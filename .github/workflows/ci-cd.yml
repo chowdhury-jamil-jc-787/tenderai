@@ -605,7 +605,7 @@ jobs:
           bash -n "$script"
 
           # =============================================
-          # UPLOAD APPLICATION
+          # UPLOAD APPLICATIONS
           # =============================================
 
           echo "Uploading application to VPS"
