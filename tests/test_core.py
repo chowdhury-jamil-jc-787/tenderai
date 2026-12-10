@@ -98,11 +98,22 @@ def test_insert_update_and_replay(db,cfg,raw):
     assert queries.tender_detail(db,rows[0]['id'])['documents']
 
 def test_empty_does_not_delete(db,cfg,raw):
-    collector.collect(db,cfg,'vendorpanel',adapter=FixtureAdapter([raw]))
-    collector.collect(db,cfg,'vendorpanel',adapter=FixtureAdapter([]))
+    first=collector.collect(db,cfg,'vendorpanel',adapter=FixtureAdapter([raw]))
+    assert first['status']=='succeeded'
+    current=queries.list_tenders(db,cfg,{})
+    assert current['count']==1
+    tender_id=current['results'][0]['id']
+
+    empty=collector.collect(db,cfg,'vendorpanel',adapter=FixtureAdapter([]))
+    assert empty['status']=='succeeded'
     assert queries.stats(db)['total']==1
     assert queries.list_tenders(db,cfg,{'current_only':'true'})['count']==0
-    assert queries.list_tenders(db,cfg,{})['results'][0]['seen_in_latest_collection'] is False
+    assert queries.list_tenders(db,cfg,{})['count']==0
+
+    history=queries.list_tenders(db,cfg,{'current_only':'false'})
+    assert history['count']==1
+    assert history['results'][0]['id']==tender_id
+    assert history['results'][0]['seen_in_latest_collection'] is False
 
 def test_failure_preserves_previous_data(db,cfg,raw):
     collector.collect(db,cfg,'vendorpanel',adapter=FixtureAdapter([raw]))
