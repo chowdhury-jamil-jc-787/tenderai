@@ -1,0 +1,7 @@
+# Build verification
+
+- Offline test command: `python -m pytest -q` — **25 passed, 1 module skipped**. Skipped module contains two Flask-dependent tests because Flask/Swagger UI dependencies could not be installed in the build environment.
+- Python source compilation passed; SQLAlchemy generated MySQL table and index DDL successfully. SQLite tests verify the full collection transaction, repeat imports, updated/unchanged counts, rollback after failed writes, failure preservation, empty feed behavior, filters, pagination, source lease recovery and fixture-based parsing.
+- HTTP tests use mock transports for multi-page feeds, allowlist, non-public DNS, 429 retry header and maximum byte limit. Config tests cover loading the included template, special-character passwords and deferred sources.
+- No live MySQL service, installed Flask/PyMySQL/Swagger packages or accessible source DNS in the build environment. Neither live RSS body was obtained. Runtime API routing, MySQL concurrency, source availability and actual field coverage are NOT verified. The ZIP is an implementation with explicit acceptance steps, not a claim of deployment-ready live data completeness.
+- Acceptance on target machine: install requirements, generate .env, probe both sources, initialize MySQL, fetch each twice, check counts, start API, execute GET /api/health, GET /api/tenders and GET /api/jobs in Swagger; run pytest with full dependencies.

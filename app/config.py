@@ -1,0 +1,898 @@
+"""Deployment configuration; secrets never appear in settings repr."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
+
+from dotenv import load_dotenv
+from sqlalchemy.engine import URL, make_url
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+# =========================================================
+# ENVIRONMENT VARIABLE HELPERS
+# =========================================================
+
+def env(name, default=None):
+    value = os.getenv(name, default)
+
+    if value is None:
+        raise ValueError(f"Missing {name}; configure .env")
+
+    return value
+
+
+def number(name, default, low, high):
+    try:
+        value = int(env(name, str(default)))
+    except ValueError:
+        raise ValueError(
+            f"{name} must be an integer"
+        ) from None
+
+    if not low <= value <= high:
+        raise ValueError(
+            f"{name} must be between {low} and {high}"
+        )
+
+    return value
+
+
+def decimal(name, default, low, high):
+    try:
+        value = float(env(name, str(default)))
+    except (ValueError, TypeError):
+        raise ValueError(
+            f"{name} must be a number"
+        ) from None
+
+    if not math.isfinite(value) or not low <= value <= high:
+        raise ValueError(
+            f"{name} must be between {low} and {high}"
+        )
+
+    return value
+
+
+def optional_decimal(name, low, high):
+    if not env(name, '').strip():
+        return None
+
+    return decimal(name, 0, low, high)
+
+
+def flag(name, default=False):
+    value = env(
+        name,
+        str(default)
+    ).strip().lower()
+
+    if value not in {'true', 'false', '1', '0'}:
+        raise ValueError(
+            f"{name} must be true or false"
+        )
+
+    return value in {'true', '1'}
+
+
+def csv(name):
+    return tuple(
+        dict.fromkeys(
+            x.strip()
+            for x in env(name, '').split(',')
+            if x.strip()
+        )
+    )
+
+
+# =========================================================
+# COLLECTION CATEGORY CONFIGURATION
+# =========================================================
+
+def collection_categories():
+    """
+    JSON category configuration takes priority.
+
+    VendorPanel category names contain commas, so splitting
+    them using a normal CSV parser would produce incorrect
+    category names.
+
+    Legacy COLLECT_CATEGORIES remains supported.
+    """
+
+    raw = env(
+        'COLLECT_CATEGORIES_JSON',
+        ''
+    ).strip()
+
+    if not raw:
+        return csv('COLLECT_CATEGORIES')
+
+    try:
+        values = json.loads(raw)
+
+    except ValueError:
+        raise ValueError(
+            'COLLECT_CATEGORIES_JSON must be a JSON array of strings'
+        ) from None
+
+    if not isinstance(values, list) or any(
+        not isinstance(x, str) or not x.strip()
+        for x in values
+    ):
+        raise ValueError(
+            'COLLECT_CATEGORIES_JSON must be a JSON array '
+            'of nonempty strings'
+        )
+
+    # Remove duplicates without changing original category names.
+
+    unique = {}
+
+    for value in values:
+        value = value.strip()
+
+        unique.setdefault(
+            value.casefold(),
+            value
+        )
+
+    return tuple(unique.values())
+
+
+# =========================================================
+# HTTPS VALIDATION
+# =========================================================
+
+def https_host(url):
+    try:
+        p = urlsplit(url)
+
+        if (
+            p.scheme == 'https'
+            and p.hostname
+            and p.username is None
+            and p.password is None
+            and p.port in (None, 443)
+        ):
+            return p.hostname.lower()
+
+    except (ValueError, TypeError):
+        pass
+
+    raise ValueError(
+        'Source must use HTTPS without credentials or custom port'
+    )
+
+
+# =========================================================
+# TENDER WEBSITE CONFIGURATION
+# =========================================================
+
+@dataclass(frozen=True)
+class Source:
+
+    id: str
+    name: str
+    format: str
+    website: str
+
+    url: str = ''
+    enabled: bool = False
+
+    timezone: str = 'Australia/Sydney'
+
+    interval_seconds: int = 3600
+
+    allowed_hosts: tuple[str, ...] = ()
+
+    attribution: str = ''
+
+    default_status: str = 'unknown'
+
+    options: dict = field(
+        default_factory=dict,
+        repr=False
+    )
+
+    @classmethod
+    def parse(cls, item):
+
+        if not isinstance(item, dict):
+            raise ValueError(
+                'Source entries must be JSON objects'
+            )
+
+        try:
+            obj = cls(**item)
+
+            if not re.fullmatch(
+                r'[a-z][a-z0-9_-]{0,59}',
+                obj.id
+            ):
+                raise ValueError('Invalid source ID')
+
+            if (
+                not isinstance(obj.name, str)
+                or not obj.name.strip()
+                or len(obj.name) > 200
+            ):
+                raise ValueError('Invalid source name')
+
+            if obj.format not in {
+                'rss',
+                'json',
+                'deferred'
+            }:
+                raise ValueError(
+                    'Only structured RSS/JSON adapters are supported'
+                )
+
+            if (
+                type(obj.enabled) is not bool
+                or type(obj.interval_seconds) is not int
+                or not 60 <= obj.interval_seconds <= 2592000
+            ):
+                raise ValueError(
+                    'Invalid enabled flag or collection interval'
+                )
+
+            if obj.enabled and obj.format == 'deferred':
+                raise ValueError(
+                    'Deferred source cannot be enabled'
+                )
+
+            if obj.format != 'deferred' and not obj.url:
+                raise ValueError(
+                    'Structured sources require a public endpoint'
+                )
+
+            if (
+                not isinstance(obj.options, dict)
+                or not isinstance(
+                    obj.allowed_hosts,
+                    (tuple, list)
+                )
+            ):
+                raise ValueError(
+                    'Invalid source options or hosts'
+                )
+
+            if obj.default_status not in {
+                'open',
+                'closed',
+                'cancelled',
+                'awarded',
+                'unknown'
+            }:
+                raise ValueError(
+                    'Invalid source default status'
+                )
+
+            ZoneInfo(obj.timezone)
+
+            https_host(obj.website)
+
+            hosts = (
+                [https_host(obj.url)]
+                if obj.url
+                else []
+            )
+
+            for host in obj.allowed_hosts:
+
+                if (
+                    not isinstance(host, str)
+                    or not re.fullmatch(
+                        r'[a-zA-Z0-9.-]+',
+                        host
+                    )
+                ):
+                    raise ValueError(
+                        'Allowed hosts must be exact DNS names'
+                    )
+
+                hosts.append(host.lower())
+
+            return cls(
+                **{
+                    **item,
+                    'allowed_hosts': tuple(
+                        dict.fromkeys(hosts)
+                    )
+                }
+            )
+
+        except (TypeError, ValueError, KeyError):
+            raise ValueError(
+                'Invalid SOURCES_JSON entry; check ID, URL, '
+                'format, timezone and options'
+            ) from None
+
+
+# =========================================================
+# CENTRAL APPLICATION SETTINGS
+# =========================================================
+
+@dataclass(frozen=True)
+class Settings:
+
+    # Database and API authentication
+
+    database_url: URL = field(repr=False)
+
+    admin_key: str = field(repr=False)
+
+    read_key: str = field(repr=False)
+
+    sources: dict[str, Source]
+
+    # Application
+
+    host: str = '127.0.0.1'
+    port: int = 8080
+    log_level: str = 'INFO'
+
+    cors_origins: tuple[str, ...] = ()
+
+    # Database
+
+    pool_size: int = 2
+    max_overflow: int = 1
+    pool_recycle: int = 300
+    pool_timeout: int = 15
+
+    db_connect_timeout: int = 10
+    db_read_timeout: int = 90
+    db_lock_timeout: int = 20
+
+    # HTTP collection
+
+    http_timeout: int = 25
+    fetch_budget: int = 180
+
+    max_bytes: int = 10_000_000
+    max_pages: int = 30
+    max_records: int = 10000
+
+    delay_ms: int = 750
+
+    user_agent: str = 'TenderAPI/1.0'
+
+    # Scheduler and background jobs
+
+    lease_seconds: int = 900
+    retry_seconds: int = 300
+    poll_seconds: int = 30
+
+    # API and database processing
+
+    page_size: int = 100
+    batch_size: int = 250
+    web_threads: int = 4
+
+    # Existing collection filters
+
+    keywords: tuple[str, ...] = ()
+    states: tuple[str, ...] = ()
+    categories: tuple[str, ...] = ()
+    statuses: tuple[str, ...] = ()
+
+    include_unknown: bool = True
+
+    # -----------------------------------------------------
+    # NEW: Business and geographical filters
+    # -----------------------------------------------------
+
+    country: str = ''
+
+    # Zero disables radius filtering.
+    radius_km: float = 0.0
+
+    base_address: str = ''
+
+    electrical_only: bool = False
+
+    # Optional verified coordinates.
+    # Avoid geocoding the company address repeatedly.
+
+    base_latitude: float | None = None
+    base_longitude: float | None = None
+
+    # =====================================================
+    # LOAD CONFIGURATION
+    # =====================================================
+
+    @classmethod
+    def load(cls):
+
+        load_dotenv(
+            os.getenv(
+                'ENV_FILE',
+                str(ROOT / '.env')
+            ),
+            override=False
+        )
+
+        # -------------------------------------------------
+        # Database connection
+        # -------------------------------------------------
+
+        override = env(
+            'DATABASE_URL',
+            ''
+        ).strip()
+
+        if override:
+
+            try:
+                url = make_url(override)
+
+            except Exception:
+                raise ValueError(
+                    'Invalid DATABASE_URL'
+                ) from None
+
+            if (
+                url.get_backend_name()
+                not in {'sqlite', 'mysql'}
+
+                or (
+                    url.get_backend_name() == 'mysql'
+                    and url.drivername != 'mysql+pymysql'
+                )
+            ):
+                raise ValueError(
+                    'Use mysql+pymysql or SQLite for tests'
+                )
+
+        else:
+
+            url = URL.create(
+                'mysql+pymysql',
+
+                username=env('DB_USER'),
+
+                password=env('DB_PASSWORD'),
+
+                host=env(
+                    'DB_HOST',
+                    '127.0.0.1'
+                ),
+
+                port=number(
+                    'DB_PORT',
+                    3306,
+                    1,
+                    65535
+                ),
+
+                database=env('DB_NAME'),
+
+                query={
+                    'charset': 'utf8mb4'
+                }
+            )
+
+        # -------------------------------------------------
+        # API authentication
+        # -------------------------------------------------
+
+        admin = env('API_ADMIN_KEY')
+        read = env('API_READ_KEY')
+
+        if (
+            min(len(admin), len(read)) < 24
+            or admin == read
+            or any(
+                c.isspace()
+                for c in admin + read
+            )
+        ):
+            raise ValueError(
+                'Use two distinct API keys of at least '
+                '24 non-whitespace characters; run setup_env.py'
+            )
+
+        # -------------------------------------------------
+        # Website sources
+        # -------------------------------------------------
+
+        try:
+            raw = json.loads(
+                env('SOURCES_JSON')
+            )
+
+            if not isinstance(raw, list):
+                raise ValueError()
+
+        except ValueError:
+            raise ValueError(
+                'SOURCES_JSON must be a JSON array'
+            ) from None
+
+        sources = {}
+
+        for item in raw:
+
+            spec = Source.parse(item)
+
+            if spec.id in sources:
+                raise ValueError(
+                    'Duplicate source ID'
+                )
+
+            sources[spec.id] = spec
+
+        # -------------------------------------------------
+        # Collection execution limits
+        # -------------------------------------------------
+
+        timeout = number(
+            'HTTP_TIMEOUT_SECONDS',
+            25,
+            1,
+            120
+        )
+
+        budget = number(
+            'FETCH_BUDGET_SECONDS',
+            180,
+            10,
+            3600
+        )
+
+        lease = number(
+            'JOB_LEASE_SECONDS',
+            900,
+            90,
+            86400
+        )
+
+        if lease <= budget + timeout + 120:
+
+            raise ValueError(
+                'JOB_LEASE_SECONDS must exceed '
+                'FETCH_BUDGET_SECONDS + HTTP_TIMEOUT_SECONDS + 120'
+            )
+
+        # -------------------------------------------------
+        # Logging
+        # -------------------------------------------------
+
+        level = env(
+            'LOG_LEVEL',
+            'INFO'
+        ).upper()
+
+        if level not in {
+            'DEBUG',
+            'INFO',
+            'WARNING',
+            'ERROR',
+            'CRITICAL'
+        }:
+            raise ValueError(
+                'Invalid LOG_LEVEL'
+            )
+
+        # -------------------------------------------------
+        # Australian state filters
+        # -------------------------------------------------
+
+        states = tuple(
+            x.upper()
+            for x in csv('COLLECT_STATES')
+        )
+
+        if any(
+            x not in {
+                'ACT',
+                'NSW',
+                'NT',
+                'QLD',
+                'SA',
+                'TAS',
+                'VIC',
+                'WA'
+            }
+            for x in states
+        ):
+            raise ValueError(
+                'COLLECT_STATES must contain Australian state codes'
+            )
+
+        # -------------------------------------------------
+        # Tender status filters
+        # -------------------------------------------------
+
+        statuses = tuple(
+            x.lower()
+            for x in csv('COLLECT_STATUSES')
+        )
+
+        if any(
+            x not in {
+                'open',
+                'closed',
+                'cancelled',
+                'awarded',
+                'unknown'
+            }
+            for x in statuses
+        ):
+            raise ValueError(
+                'Invalid COLLECT_STATUSES'
+            )
+
+        # -------------------------------------------------
+        # Country filter
+        # -------------------------------------------------
+
+        country = env(
+            'COLLECT_COUNTRY',
+            ''
+        ).strip()
+
+        # -------------------------------------------------
+        # Geographic radius filter
+        # -------------------------------------------------
+
+        radius_km = decimal(
+            'COLLECT_RADIUS_KM',
+            0,
+            0,
+            20000
+        )
+
+        base_address = env(
+            'COLLECT_BASE_ADDRESS',
+            ''
+        ).strip()
+
+        base_latitude = optional_decimal(
+            'COLLECT_BASE_LATITUDE',
+            -90,
+            90
+        )
+
+        base_longitude = optional_decimal(
+            'COLLECT_BASE_LONGITUDE',
+            -180,
+            180
+        )
+
+        # Both coordinates must be supplied together.
+
+        if (
+            (base_latitude is None)
+            != (base_longitude is None)
+        ):
+            raise ValueError(
+                'Configure both COLLECT_BASE_LATITUDE '
+                'and COLLECT_BASE_LONGITUDE, or neither'
+            )
+
+        # Radius filtering requires a reference location.
+
+        if (
+            radius_km > 0
+            and not base_address
+            and base_latitude is None
+        ):
+            raise ValueError(
+                'COLLECT_RADIUS_KM requires COLLECT_BASE_ADDRESS '
+                'or both base coordinates'
+            )
+
+        # =================================================
+        # BUILD SETTINGS
+        # =================================================
+
+        return cls(
+
+            database_url=url,
+
+            admin_key=admin,
+            read_key=read,
+
+            sources=sources,
+
+            # Application
+
+            host=env(
+                'APP_HOST',
+                '127.0.0.1'
+            ),
+
+            port=number(
+                'APP_PORT',
+                8080,
+                1,
+                65535
+            ),
+
+            log_level=level,
+
+            cors_origins=csv('CORS_ORIGINS'),
+
+            # Database
+
+            pool_size=number(
+                'DB_POOL_SIZE',
+                2,
+                1,
+                20
+            ),
+
+            max_overflow=number(
+                'DB_MAX_OVERFLOW',
+                1,
+                0,
+                20
+            ),
+
+            pool_recycle=number(
+                'DB_POOL_RECYCLE_SECONDS',
+                300,
+                1,
+                86400
+            ),
+
+            pool_timeout=number(
+                'DB_POOL_TIMEOUT_SECONDS',
+                15,
+                1,
+                600
+            ),
+
+            db_connect_timeout=number(
+                'DB_CONNECT_TIMEOUT_SECONDS',
+                10,
+                1,
+                120
+            ),
+
+            db_read_timeout=number(
+                'DB_READ_TIMEOUT_SECONDS',
+                90,
+                1,
+                3600
+            ),
+
+            db_lock_timeout=number(
+                'DB_LOCK_WAIT_TIMEOUT_SECONDS',
+                20,
+                1,
+                600
+            ),
+
+            # HTTP and collection
+
+            http_timeout=timeout,
+
+            fetch_budget=budget,
+
+            max_bytes=number(
+                'HTTP_MAX_BYTES',
+                10000000,
+                1024,
+                50000000
+            ),
+
+            max_pages=number(
+                'FETCH_MAX_PAGES',
+                30,
+                1,
+                1000
+            ),
+
+            max_records=number(
+                'FETCH_MAX_RECORDS',
+                10000,
+                1,
+                100000
+            ),
+
+            delay_ms=number(
+                'HTTP_DELAY_MS',
+                750,
+                0,
+                60000
+            ),
+
+            user_agent=env(
+                'HTTP_USER_AGENT',
+                'TenderAPI/1.0'
+            ),
+
+            # Scheduler
+
+            lease_seconds=lease,
+
+            retry_seconds=number(
+                'RETRY_SECONDS',
+                300,
+                30,
+                86400
+            ),
+
+            poll_seconds=number(
+                'SCHEDULER_POLL_SECONDS',
+                30,
+                1,
+                3600
+            ),
+
+            # API and database batches
+
+            page_size=number(
+                'API_MAX_PAGE_SIZE',
+                100,
+                1,
+                500
+            ),
+
+            batch_size=number(
+                'DB_BATCH_SIZE',
+                250,
+                1,
+                1000
+            ),
+
+            web_threads=number(
+                'WEB_THREADS',
+                4,
+                1,
+                64
+            ),
+
+            # Business filters
+
+            keywords=csv('COLLECT_KEYWORDS'),
+
+            states=states,
+
+            categories=collection_categories(),
+
+            statuses=statuses,
+
+            include_unknown=flag(
+                'COLLECT_INCLUDE_UNKNOWN',
+                True
+            ),
+
+            country=country,
+
+            radius_km=radius_km,
+
+            base_address=base_address,
+
+            electrical_only=flag(
+                'COLLECT_ELECTRICAL_ONLY'
+            ),
+
+            base_latitude=base_latitude,
+
+            base_longitude=base_longitude
+        )
+
+
+# =========================================================
+# CACHED SETTINGS
+# =========================================================
+
+@lru_cache(maxsize=1)
+def settings():
+    return Settings.load()
