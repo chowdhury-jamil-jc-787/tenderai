@@ -1,15 +1,27 @@
-# Complete V2 package verification
+# Opportunity Alert stage 1 verification
 
-## Executed for this package
+## Executed in the isolated development environment
 
-- `python -m pytest -q`: **44 passed, 3 skipped**. The skips are two Flask-dependent modules and one disposable MySQL integration test. Includes all original core/config/HTTP tests, account/session/permission service tests, dynamic filters, persistent radius toggle, all-record retention, document metadata and availability, change history, location cache, conditional 304 response, scheduling permission, heartbeat, schema migration and legacy MySQL index budget.
-- Offline replay of the original saved VendorPanel RSS: 382 valid unique records inserted; zero discarded; 43 electrical records; specification counts extracted for all 382 records, 358 positive counts. Second replay: 382 unchanged, zero new or updated. No provider request was made.
-- Compiled Python sources, MySQL DDL and indexes; confirmed 15 model tables and 49 documented REST operations. Validated YAML parsing, master push trigger, all workflow Bash blocks, embedded remote Python, and standalone shell syntax. Regenerated SQL and OpenAPI documentation from final code.
+- `python -m pytest -q --disable-warnings --tb=short`: **53 passed, 4 skipped, 0 failed**.
+- Python compilation of `app/` and `tests/`: successful.
+- All 16 model tables and their explicit indexes compiled using the MySQL SQLAlchemy dialect. The generated `mysql_schema.sql` is a fresh-schema reference, not a script to execute on production.
+- OpenAPI generated successfully: 60 operations (49 pre-existing plus 11 opportunity operations); local schema references resolved.
+- PNG renderer generated a valid 1080 x 2079 sample image, visually reviewed for text wrapping and layout. Sample uses fictional data only.
 
-## Not verified in this environment
+The skipped checks are three Flask-dependent HTTP test modules (`test_api.py`, `test_v2_api.py`, `test_opportunity_api.py`) because Flask and its Swagger dependency are unavailable in this environment, and the disposable MySQL integration test because no local MySQL test server is configured. Pillow was available for the PNG service test. HTTP and MySQL tests are included and should be executed locally/through CI with the required dependencies. No live provider fetch or production database connection was performed for this upgrade.
 
-Flask, Flask Swagger UI, Waitress and PyMySQL are not installed here. The full HTTP tests and MySQL runtime integration test are included in the GitHub Actions workflow and must pass there before deployment. The service-level tests used SQLite and mocked HTTP. No production database, VPS, GitHub repository or live provider was accessed. Provider approval, authenticated supplier document access, SMTP delivery and live operation remain operator verification items.
+## Covered by the tests
 
-## Security and operational boundaries
+- Existing core collector, duplicate prevention, leases, failed feed rollback, historical membership, geo cache, document metadata, dynamic radius, database compatibility, account login, token rotation/revocation, password changes and reset, permission catalog, rate limiting and source settings.
+- New shared opportunity tabs, daily/weekly local-calendar boundaries, next/above/unknown deadline filters, editable overrides and reset-to-source, stale version conflicts, custom choices, user/manual assignment, editable CBD distance and reference, missing values, manual creation, submission snapshots, archived restoration, source recollection preserving edits, additive migration and legacy favourite preservation, source-count repair and HTTP 304 membership, cursor order and uniqueness, explicit state suffix parsing, PNG decoding, and new OpenAPI paths.
+- The disposable MySQL test has been extended to exercise the new schema, opportunity edits and queries, shared shortlist, source recollection and retention. It remains unexecuted here.
 
-No live `.env`, SSH keys, source snapshot or database is included. The existing hourly VendorPanel request floor is retained until permitted one-minute access is confirmed; the worker checks due schedules at most every 10 seconds while idle. Private document retrieval is not implemented without a supported provider integration. File rollback does not reverse database DDL; back up MySQL before deployment.
+## Before production
+
+1. Install the local image dependency from `app/requirements-opportunity.txt` and run all tests in your existing environment.
+2. Review the root requirements and CI workflow separately. Ensure Pillow is installed by production and CI.
+3. Back up the main MySQL database and coordinate migration during a maintenance window. Use the same main DB for local application validation; do not point the disposable integration test at it.
+4. Verify the full HTTP login, refreshed tokens, permissions, dashboard data, edits, PNG download and workflow transitions locally. Confirm data written into the main DB is intended. Do not run a duplicate local worker.
+5. Push to master only after local approval. Verify schema, health, worker heartbeat and repeat collection counts in production.
+
+Known limits: provider-approved one-minute polling not enabled by default; private specification files and ten deferred providers remain unimplemented; interstate geocoding is not comprehensive; web/Android dashboard and native WhatsApp share sheet require frontend integration. No root configuration or deployment changes are included in this ZIP.

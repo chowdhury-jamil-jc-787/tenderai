@@ -51,6 +51,18 @@ def test_mysql_additive_upgrade_and_auth(cfg):
         pair=accounts.login(db,'mysql-fixture@example.com','secure-test-passphrase')
         assert accounts.authenticate(db,pair['access_token'])['role']=='viewer'
         rotated=accounts.refresh(db,pair['refresh_token']); assert accounts.authenticate(db,rotated['access_token'])
+        from app.services import opportunities as o
+        with db.transaction() as s:
+            editor=accounts.new_user(s,'mysql-estimator@example.com','Estimator','secure-test-passphrase','estimator')['id']
+        edited=o.edit(db,cfg,saved,editor,0,{'title':'Verified manual project','fit_with':'TEC','status':'open'},[])
+        item=o.transition(db,cfg,saved,editor,edited['version'],'favourite')
+        assert item['workflow']=='favourite'
+        assert o.dashboard(db,cfg,{'tab':'favourite','q':'Verified manual project'})['count']==1
+        assert o.dashboard(db,cfg,{'tab':'closing_soon','period':'above','limit':'1'})['count']==1
+        assert collector.collect(db,cfg,'vendorpanel',adapter=Feed([raw(title='Electrical amendment')]))['status']=='succeeded'
+        assert o.details(db,cfg,saved)['title']=='Verified manual project'
+        assert o.details(db,cfg,saved)['fetched_values']['title']=='Electrical amendment'
+        assert db.schema_status()['expected_tables']==16
     finally:
         # This URL is guarded above; it is the isolated CI test database only.
         Base.metadata.drop_all(db.engine); db.engine.dispose()

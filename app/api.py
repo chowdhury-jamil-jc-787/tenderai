@@ -86,11 +86,11 @@ def live():
 def health():
 
     db, cfg = context()
-    from app.models_v2 import User, UserSession, AppSetting, WorkerState, TenderRevision, LocationCache, Favourite, RefreshGrant, PasswordReset, RateBucket, AuditLog, TenderSupplement
+    from app.models_v2 import User, UserSession, AppSetting, WorkerState, TenderRevision, LocationCache, Favourite, RefreshGrant, PasswordReset, RateBucket, AuditLog, TenderSupplement, Opportunity
 
     with db.transaction() as s:
 
-        for model in (User, UserSession, AppSetting, WorkerState, TenderRevision, LocationCache, Favourite, RefreshGrant, PasswordReset, RateBucket, AuditLog, TenderSupplement):
+        for model in (User, UserSession, AppSetting, WorkerState, TenderRevision, LocationCache, Favourite, RefreshGrant, PasswordReset, RateBucket, AuditLog, TenderSupplement, Opportunity):
             s.execute(select(model.__table__).limit(0))
         registered = set(
             s.scalars(select(SourceState.id))
@@ -138,7 +138,8 @@ def health():
                 if ready
                 else 'sources_not_synced'
             ),
-            'registered_sources': len(registered),
+            'registered_sources': len(registered.intersection(cfg.sources)),
+            'opportunity_workflow': True,
             'configured_sources': len(cfg.sources),
         },
     )

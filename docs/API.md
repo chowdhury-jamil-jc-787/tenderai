@@ -1,5 +1,7 @@
 # TEC Tender API V2 integration contract
 
+**Opportunity Alert extension:** see [OPPORTUNITY_API.md](OPPORTUNITY_API.md) for the 11 new REST operations (shared dashboard, edits, workflow, options, CBD, history, PNG). Legacy routes below retain their original contracts. The generated `openapi.json` documents all 60 operations.
+
 Production base URL: `https://tenderai.ampecportal.com`. Local base: `http://127.0.0.1:8080`. The complete, generated OpenAPI schema is in `openapi.json` and served at `/api/openapi.json`. Interactive Swagger: `/docs/`.
 
 ## Response and authentication
@@ -49,7 +51,7 @@ Authorized estimators/admins may add additional scope/contact/submission notes a
 ```
 The supplement persists independently of RSS updates. Only store links and content your organization is permitted to share internally; avoid signed URLs or URLs with embedded credentials. Render feed/supplement text as plain text, not arbitrary HTML. The document API does not proxy or bypass access control. Original tender links allow the user to review supplier-only documents through their authorized browser account. `PATCH /api/tenders/{id}/location` accepts explicit coordinates, state, site address and evidence; base coordinates must be configured. Verify the actual single project site before using manual verification. `DELETE` clears the manual override; the next full feed restores source location. `POST .../refresh` schedules the next eligible source refresh rather than scraping the tender page.
 
-## Routes (49 operations)
+## Legacy V2 routes (49 operations; 11 additional Opportunity Alert operations documented separately)
 
 | Method | Route | Access |
 |---|---|---|

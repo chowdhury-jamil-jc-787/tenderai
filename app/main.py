@@ -7,7 +7,7 @@ from app.config import settings
 from app.db import Database
 from app.errors import BusyError, FetchError, NotFound, safe_error
 from app.api import bp,response
-from app import api_v2  # registers V2 endpoints on the existing blueprint
+from app import api_v2, api_opportunities  # register all routes before blueprint registration
 from app.services.accounts import AccountError
 from app.openapi import register_docs
 
@@ -35,6 +35,7 @@ def create_app(cfg=None,db=None):
                 r.headers['Access-Control-Allow-Origin']=origin
                 r.headers['Access-Control-Allow-Methods']='GET, POST, PATCH, PUT, DELETE, OPTIONS'
                 r.headers['Access-Control-Allow-Headers']='Authorization, Content-Type'
+                r.headers['Access-Control-Expose-Headers']='Content-Disposition'
                 r.headers.add('Vary','Origin')
         return r
 

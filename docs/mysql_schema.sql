@@ -193,6 +193,27 @@ CREATE TABLE ti_v1_favourites (
 	FOREIGN KEY(tender_id) REFERENCES ti_v1_tenders (id)
 );
 
+CREATE TABLE ti_v1_opportunities (
+	tender_id BIGINT NOT NULL, 
+	workflow VARCHAR(24) NOT NULL, 
+	previous_workflow VARCHAR(24), 
+	overrides JSON NOT NULL, 
+	opening_override DATETIME, 
+	expiry_override DATETIME, 
+	submitted_at DATETIME, 
+	submission_snapshot JSON, 
+	submitted_by BIGINT, 
+	updated_by BIGINT, 
+	updated_at DATETIME NOT NULL, 
+	version INTEGER NOT NULL, 
+	PRIMARY KEY (tender_id), 
+	FOREIGN KEY(tender_id) REFERENCES ti_v1_tenders (id), 
+	FOREIGN KEY(submitted_by) REFERENCES ti_v1_users (id), 
+	FOREIGN KEY(updated_by) REFERENCES ti_v1_users (id)
+);
+
+CREATE INDEX ix_opp_workflow_id ON ti_v1_opportunities (workflow, tender_id);
+
 CREATE TABLE ti_v1_refresh_grants (
 	token_hash VARCHAR(64) NOT NULL, 
 	session_id BIGINT NOT NULL, 
@@ -207,6 +228,7 @@ CREATE TABLE ti_v1_tender_history (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	tender_id BIGINT NOT NULL, 
 	kind VARCHAR(32) NOT NULL, 
+	actor_id BIGINT, 
 	changes JSON NOT NULL, 
 	created_at DATETIME NOT NULL, 
 	PRIMARY KEY (id), 

@@ -17,7 +17,7 @@ python -m app.cli init
 python -m app.cli schema-status
 ```
 
-Do not create a user until initialization succeeds and schema-status reports ready, with 15 of 15 required tables, no missing columns and no missing/invalid indexes. The status command is read-only. Do not drop existing tables or change global database server settings. MySQL DDL can commit implicitly; rerunning init resumes missing steps. Restore existing production services after maintenance as appropriate. If either command reports an error, inspect that output before continuing.
+Do not create a user until initialization succeeds and schema-status reports ready, with all required tables (16 in the Opportunity Alert extension; 15 in the original V2 hotfix), no missing columns and no missing/invalid indexes. The status command is read-only. Do not drop existing tables or change global database server settings. MySQL DDL can commit implicitly; rerunning init resumes missing steps. Restore existing production services after maintenance as appropriate. If either command reports an error, inspect that output before continuing.
 
 ## Test and deployment
 

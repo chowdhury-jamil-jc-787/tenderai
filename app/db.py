@@ -503,6 +503,7 @@ class Database:
                     except DBAPIError as exc:
                         raise ValueError(f'Unable to create {model_table.name}: {safe_error(exc)}') from None
             self._migrate_user_email_hash(connection, models_v2.User.__table__)
+            self._add_missing_columns(connection, models_v2.TenderRevision.__table__, ('actor_id',), 'Opportunity revision')
 
             # Preserve existing geographical migration.
 
@@ -565,3 +566,11 @@ class Database:
 
         from app.services.settings_service import initialize
         initialize(self)
+        from app.services.opportunities import initialize as initialize_opportunities
+        initialize_opportunities(self)
+        # Repair the old confirmed-only source count without changing feed membership.
+        with self.transaction() as session:
+            for source in session.scalars(select(SourceState)):
+                if source.id != 'manual' and source.last_success_run_id is not None:
+                    source.last_count = session.scalar(select(func.count()).select_from(Tender).where(
+                        Tender.source_id == source.id, Tender.last_seen_run_id == source.last_success_run_id)) or 0

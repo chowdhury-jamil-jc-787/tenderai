@@ -160,4 +160,5 @@ def extend_spec(spec):
     add('/api/settings/collection','patch','Change source interval and activation','Settings',schema='CollectionSettingsResponse',request='CollectionSettings',permission='settings.manage')
     add('/api/sources/{source_id}','patch','Update source settings','Sources',schema='SourceResponse',request='SourceSettings',parameters=source_param,permission='sources.manage')
     spec['tags']=[{'name':name} for name in ('System','Authentication','Tenders','Favourites','Sources','Collection','Jobs','Users','Settings')]
-    return spec
+    from app.openapi_opportunities import extend_opportunities
+    return extend_opportunities(spec)

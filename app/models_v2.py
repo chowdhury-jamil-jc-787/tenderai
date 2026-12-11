@@ -88,6 +88,7 @@ class TenderRevision(Base):
     id: Mapped[int] = mapped_column(PK, primary_key=True, autoincrement=True)
     tender_id: Mapped[int] = mapped_column(ForeignKey('ti_v1_tenders.id'), nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_id: Mapped[int | None] = mapped_column(PK)
     changes: Mapped[dict] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
     __table_args__ = (Index('ix_v2_revision_tender_id', 'tender_id', 'id'),)
@@ -115,3 +116,23 @@ class TenderSupplement(Base):
     data: Mapped[dict] = mapped_column(JSON, nullable=False)
     updated_by: Mapped[int] = mapped_column(ForeignKey('ti_v1_users.id'), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class Opportunity(Base):
+    """Shared workflow and manual overrides; the feed record stays authoritative
+    for fields without an override. No duplication of source identities.
+    """
+    __tablename__ = 'ti_v1_opportunities'
+    tender_id: Mapped[int] = mapped_column(ForeignKey('ti_v1_tenders.id'), primary_key=True)
+    workflow: Mapped[str] = mapped_column(String(24), default='opening', nullable=False)
+    previous_workflow: Mapped[str | None] = mapped_column(String(24))
+    overrides: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    opening_override: Mapped[datetime | None] = mapped_column(DateTime)
+    expiry_override: Mapped[datetime | None] = mapped_column(DateTime)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime)
+    submission_snapshot: Mapped[dict | None] = mapped_column(JSON)
+    submitted_by: Mapped[int | None] = mapped_column(ForeignKey('ti_v1_users.id'))
+    updated_by: Mapped[int | None] = mapped_column(ForeignKey('ti_v1_users.id'))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
+    version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    __table_args__ = (Index('ix_opp_workflow_id', 'workflow', 'tender_id'),)

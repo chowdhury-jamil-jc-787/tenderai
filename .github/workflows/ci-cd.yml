@@ -1,4 +1,4 @@
-name: TEC Tender API CI/CD
+name: TEC Opportunity Alert CI/CD
 
 on:
   push:
@@ -69,6 +69,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install -r requirements-dev.txt
+          python -m pip check
 
       - name: Validate Python syntax
         run: |
@@ -76,8 +77,29 @@ jobs:
 
       - name: Run automated tests
         run: |
-          python -c 'import flask, flask_swagger_ui, waitress, pymysql, argon2'
-          python -m pytest -q
+          python -c 'import flask, flask_swagger_ui, waitress, pymysql, argon2, PIL'
+          python -m pytest -q -ra --junitxml="$RUNNER_TEMP/tender-tests.xml"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          report = Path(os.environ['RUNNER_TEMP']) / 'tender-tests.xml'
+          tests = list(ElementTree.parse(report).iter('testcase'))
+          required = {
+              'test_mysql_additive_upgrade_and_auth',
+              'test_shared_workflow_http',
+              'test_manual_create_assignee_options_and_png',
+          }
+          for name in sorted(required):
+              matches = [test for test in tests if test.get('name') == name]
+              if len(matches) != 1 or any(
+                  matches[0].find(tag) is not None
+                  for tag in ('skipped', 'failure', 'error')
+              ):
+                  raise SystemExit(f'Required regression test did not pass: {name}')
+              print(f'PASS: {name}')
+          PY
 
   # =====================================================
   # PRODUCTION DEPLOYMENT
@@ -481,9 +503,23 @@ jobs:
           export APP_PORT="$PORT"
           export PYTHONUNBUFFERED=1
 
+          # Verify the renderer on this actual VPS before changing the schema.
+          .venv/bin/python -m pip check
+          .venv/bin/python - <<'PY'
+          from PIL import Image
+          from app.services.opportunity_image import render_png
+
+          with Image.open(render_png({'title': 'Deployment smoke test'})) as image:
+              if image.format != 'PNG' or image.width != 1080:
+                  raise RuntimeError('Unexpected PNG output')
+              image.verify()
+          print('PASS: Opportunity PNG rendering')
+          PY
+
           echo "Running database migration"
 
           .venv/bin/python -m app.cli init
+          .venv/bin/python -m app.cli schema-status
 
           # =============================================
           # START API AND WORKER
@@ -504,105 +540,120 @@ jobs:
           from app.config import settings
 
           cfg = settings()
+          expected_version = '2.0.0'
+          required_paths = {
+              '/api/opportunities': ('get', 'post'),
+              '/api/opportunities/{id}': ('get', 'patch'),
+              '/api/opportunities/{id}/workflow': ('post',),
+              '/api/opportunities/{id}/history': ('get',),
+              '/api/opportunities/{id}/share.png': ('get',),
+              '/api/opportunities/options': ('get',),
+              '/api/opportunities/options/{field}': ('put',),
+              '/api/opportunities/settings': ('get', 'patch'),
+          }
 
-          endpoints = (
-              "/api/health",
-              "/api/tenders",
-              "/api/tenders/review",
-              "/api/tenders/rejected",
-              "/api/tenders/stats",
-              "/api/tenders/filters",
-              "/api/worker/status",
-          ) if cfg.legacy_keys_enabled else ("/api/health",)
+          def health(client):
+              response = client.get('/api/health')
+              response.raise_for_status()
+              data = response.json()
+              result = data.get('result', {})
+              if (data.get('status_code') != 200
+                      or result.get('database') != 'connected'
+                      or result.get('schema') != 'ready'
+                      or result.get('api_version') != expected_version
+                      or result.get('opportunity_workflow') is not True):
+                  raise RuntimeError('Opportunity Alert schema or health not ready')
+              print('PASS: /api/health (Opportunity Alert)')
+
+          def opportunity_contract(client):
+              response = client.get('/api/openapi.json')
+              response.raise_for_status()
+              spec = response.json()
+              if spec.get('info', {}).get('version') != expected_version:
+                  raise RuntimeError('Unexpected OpenAPI version')
+              paths = spec.get('paths', {})
+              for path, methods in required_paths.items():
+                  for method in methods:
+                      operation = paths.get(path, {}).get(method)
+                      if not operation or operation.get('security') != [{'UserToken': []}]:
+                          raise RuntimeError(f'Missing or incorrect API contract: {method.upper()} {path}')
+              png = paths['/api/opportunities/{id}/share.png']['get']['responses']['200']['content']
+              if png.get('image/png', {}).get('schema', {}).get('format') != 'binary':
+                  raise RuntimeError('PNG response contract missing')
+              print('PASS: 11 Opportunity Alert operations and PNG contract')
+
+              # Production checks are read-only. Never create an account or a
+              # sample opportunity in the live database for a smoke test.
+              for path in ('/api/opportunities', '/api/opportunities/options',
+                           '/api/opportunities/settings', '/api/opportunities/1/share.png'):
+                  if client.get(path).status_code != 401:
+                      raise RuntimeError(f'User authentication not enforced: {path}')
+              print('PASS: Anonymous opportunity access rejected')
+
+          legacy_endpoints = (
+              '/api/tenders',
+              '/api/tenders/review',
+              '/api/tenders/rejected',
+              '/api/tenders/stats',
+              '/api/tenders/filters',
+              '/api/worker/status',
+          )
 
           for attempt in range(12):
-
               try:
-
                   with httpx.Client(
-                      base_url=f"http://127.0.0.1:{cfg.port}",
+                      base_url=f'http://127.0.0.1:{cfg.port}',
                       timeout=12,
                       trust_env=False,
-                      headers={
-                          "Authorization": f"Bearer {cfg.read_key}"
-                      },
+                      follow_redirects=False,
                   ) as client:
+                      health(client)
+                      opportunity_contract(client)
+                      headers = {'Authorization': f'Bearer {cfg.read_key}'}
 
-                      for endpoint in endpoints:
+                      # Shared API keys must not grant access to team opportunities.
+                      if cfg.read_key and client.get('/api/opportunities', headers=headers).status_code != 401:
+                          raise RuntimeError('Legacy key unexpectedly accepted for opportunities')
 
-                          response = client.get(endpoint)
-
-                          response.raise_for_status()
-
-                          data = response.json()
-
-                          if data.get("status_code") != 200:
-                              raise RuntimeError(
-                                  f"Invalid API response: {endpoint}"
-                              )
-
-                          if endpoint == "/api/health":
-                              if (data.get("result", {}).get("schema") != "ready"
-                                      or data.get("result", {}).get("api_version") != "2.0.0"):
-                                  raise RuntimeError("Database not ready")
-
-                          if endpoint == "/api/worker/status" and not data.get("result", {}).get("healthy"):
-                              raise RuntimeError("Worker heartbeat not ready")
-                          print(f"PASS: {endpoint}")
-
-                      spec = client.get("/api/openapi.json")
-                      spec.raise_for_status()
-                      if spec.json().get("info", {}).get("version") != "2.0.0":
-                          raise RuntimeError("Unexpected OpenAPI version")
-                      if not cfg.legacy_keys_enabled and client.get("/api/tenders").status_code != 401:
-                          raise RuntimeError("Legacy API key unexpectedly accepted")
-
+                      if cfg.legacy_keys_enabled:
+                          for endpoint in legacy_endpoints:
+                              response = client.get(endpoint, headers=headers)
+                              response.raise_for_status()
+                              data = response.json()
+                              if data.get('status_code') != 200:
+                                  raise RuntimeError(f'Invalid API response: {endpoint}')
+                              if endpoint == '/api/worker/status' and not data.get('result', {}).get('healthy'):
+                                  raise RuntimeError('Worker heartbeat not ready')
+                              print(f'PASS: {endpoint}')
+                      elif cfg.read_key and client.get('/api/tenders', headers=headers).status_code != 401:
+                          raise RuntimeError('Legacy API key unexpectedly accepted')
                   break
-
-              except (httpx.HTTPError, ValueError, RuntimeError):
-
+              except (httpx.HTTPError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                  # Only print controlled messages or exception class names, not
+                  # response bodies or authentication headers.
+                  reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+                  print(f'Health attempt {attempt + 1}/12: {reason}', flush=True)
                   if attempt == 11:
-                      raise RuntimeError(
-                          "Local API health check failed"
-                      ) from None
-
+                      raise RuntimeError('Local API health check failed') from None
                   time.sleep(5)
 
-          print("Local API and database checks passed")
+          print('Local API and database checks passed')
 
           with httpx.Client(
-              base_url="https://tenderai.ampecportal.com",
+              base_url='https://tenderai.ampecportal.com',
               timeout=20,
               trust_env=False,
               follow_redirects=False,
           ) as client:
-
-              response = client.get("/api/health")
-
-              response.raise_for_status()
-
-              if (response.json().get("result", {}).get("schema") != "ready"
-                      or response.json().get("result", {}).get("api_version") != "2.0.0"):
-                  raise RuntimeError("Public HTTPS health check failed")
-
-              private_paths = (
-                  "/.env",
-                  "/app/config.py",
-                  "/requirements.txt",
-                  "/.git/config",
-                  "/.venv/pyvenv.cfg",
-              )
-
-              for path in private_paths:
-
+              health(client)
+              opportunity_contract(client)
+              for path in ('/.env', '/app/config.py', '/requirements.txt',
+                           '/.git/config', '/.venv/pyvenv.cfg'):
                   response = client.get(path)
-
                   if response.status_code not in (403, 404):
-                      raise RuntimeError(
-                          f"Private file exposure: {path}"
-                      )
+                      raise RuntimeError(f'Private file exposure: {path}')
 
-          print("Public HTTPS and security checks passed")
+          print('Public HTTPS and security checks passed')
           PY
 
           # =============================================
@@ -612,7 +663,9 @@ jobs:
           "$SYSTEMCTL" is-active --quiet "$API"
           "$SYSTEMCTL" is-active --quiet "$WORKER"
 
-          printf '%s\n' "$SHA" > /home/ampecportal/.tender-deployed-sha
+          marker="$stage/deployed-sha"
+          printf '%s\n' "$SHA" > "$marker"
+          mv -f -- "$marker" /home/ampecportal/.tender-deployed-sha
 
           sudo -n "$JOURNALCTL" \
             -u "$API" \

@@ -17,3 +17,11 @@
 - Existing static integration API keys default enabled for compatibility; migrate clients to per-user tokens and disable legacy keys when no longer needed. Static admin keys can operate legacy collector/raw-data routes, not new user-only routes. Rotate exposed keys, keep `.env` and SSH key private. Treat any raw source HTML as untrusted.
 - Collect source schedule start-to-start target; no concurrent repeated jobs. Provider limits/backoff, slow jobs and worker outage can delay polling. Heartbeat distinguishes worker operation from upstream success. Fetch logs older than 90 days are cleaned in bounded batches only if not referenced; tender revision and audit history retained, plan retention policy with the business. Location cache positive TTL 30 days, negative TTL 1 day; pending/transient errors retried on subsequent full feeds.
 - The deployment reuses the established WHM/Apache/systemd bootstrap. Do not run bootstrap as root again unnecessarily. GitHub CI uses isolated MySQL. Production file rollback is not schema rollback. No live VPS deployment was attempted by the assistant.
+
+
+## Opportunity Alert extension (stage 1)
+
+- Only app, docs and tests were changed. One new overlay table and a nullable revision actor column preserve source identity and all existing data. Shared workflow and manual corrections are separate from original feed fields. Optimistic versions and row locks prevent stale team writes. Legacy personal favourites remain independent.
+- Dashboard dates and workflow filter in SQL; effective text/CBD filters scan bounded cursor batches. Closing Soon sorts by deadline with a composite cursor. The PNG renderer reads effective saved data, is rate-limited, and requires Pillow (root dependency update is a later step).
+- Existing geocoding is NSW-focused; CBD reference points are editable estimates, not surveyed boundaries. No private document access, live deployment, or automatic WhatsApp sending was added.
+- `last_count` represents retained full-feed records. The provider-approved minimum interval is unchanged until explicitly configured.

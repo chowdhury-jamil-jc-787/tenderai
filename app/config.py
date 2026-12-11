@@ -222,6 +222,8 @@ class Source:
                 obj.id
             ):
                 raise ValueError('Invalid source ID')
+            if obj.id == 'manual':
+                raise ValueError('Source ID manual is reserved for user-created opportunities')
 
             if (
                 not isinstance(obj.name, str)

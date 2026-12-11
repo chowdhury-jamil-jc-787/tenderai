@@ -20,11 +20,11 @@ def snapshot(row):
             else getattr(row,key) for key in HISTORY_FIELDS}
 
 
-def record_revision(s, row, before, kind='source_update'):
+def record_revision(s, row, before, kind='source_update', actor_id=None):
     after = snapshot(row)
     changed = {key: {'before': before.get(key), 'after': val} for key,val in after.items() if before.get(key) != val}
     if changed:
-        s.add(TenderRevision(tender_id=row.id, kind=kind, changes=changed))
+        s.add(TenderRevision(tender_id=row.id, kind=kind, changes=changed, actor_id=actor_id))
 
 
 def persist(s,cfg,source_id,run_id,records,now):

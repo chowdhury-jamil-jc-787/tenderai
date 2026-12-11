@@ -173,7 +173,7 @@ def schemas():
                   'attribution': nullable_text, 'interval_seconds': integer(minimum=60),
                   'availability': string(enum=['structured_endpoint_identified', 'deferred_no_verified_api']),
                   'last_success_at': timestamp(), 'last_attempt_at': timestamp(),
-                  'last_error': nullable_text, 'last_count': integer(minimum=0, description='Confirmed matches in the latest successful collection.'),
+                  'last_error': nullable_text, 'last_count': integer(minimum=0, description='All retained records in the latest full successful collection.'),
                   'next_fetch_at': timestamp(), 'active_run_id': integer(format='int64', nullable=True),
                   'lease_until': timestamp()})
     stats = obj({'total': integer(minimum=0, description='All stored records across classifications, including historical and unclassified records.'),

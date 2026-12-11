@@ -325,7 +325,7 @@ def location(id):
         row.updated_at=now()
         # Force the next feed hash comparison; manual override will be retained.
         row.content_hash=digest(['manual',row.id,match])
-        record_revision(s,row,before,'manual_location')
+        record_revision(s,row,before,'manual_location',actor_id=actor())
         a.audit(s,actor(),'tender.location_verified',tender_id=id)
     return response(result=q.tender_detail(db,id))
 
@@ -341,7 +341,7 @@ def clear_location(id):
         row.latitude=row.longitude=row.distance_km=row.distance_min_km=row.distance_max_km=None
         row.state=row.location=row.location_precision=row.location_details=None
         row.location_verified=False; row.match_status='needs_review'; row.match_reason='location_enrichment_pending'; row.updated_at=now()
-        row.content_hash=digest(['clear_manual',row.id,iso(now())]); record_revision(s,row,before,'manual_location_cleared')
+        row.content_hash=digest(['clear_manual',row.id,iso(now())]); record_revision(s,row,before,'manual_location_cleared',actor_id=actor())
         a.audit(s,actor(),'tender.location_cleared',tender_id=id)
     return response('Manual verification cleared; next full feed will restore source location')
 
@@ -468,6 +468,6 @@ def supplement_tender(id):
         else:
             extra.data,extra.updated_by,extra.updated_at=merged,actor(),now()
         changes={k:{'before':before.get(k),'after':v} for k,v in merged.items() if before.get(k)!=v}
-        if changes: s.add(TenderRevision(tender_id=id,kind='manual_detail',changes=changes))
+        if changes: s.add(TenderRevision(tender_id=id,kind='manual_detail',changes=changes,actor_id=actor()))
         a.audit(s,actor(),'tender.details_supplemented',tender_id=id,fields=sorted(data))
     return response(result=q.tender_detail(db,id))

@@ -369,10 +369,13 @@ def collect(db,cfg,source_id,scheduled=False,adapter=None):
                 row.feed_url=meta.get('url')
                 row.feed_etag=(meta.get('etag') or '')[:512] or None
                 row.feed_last_modified=(meta.get('last_modified') or '')[:128] or None
-                row.last_count=summary['selected']
+                row.last_count=len(records)
             else:
                 # A 304 is not an empty feed. Keep latest full-run membership.
-                summary['selected'] = row.last_count
+                previous = s.get(FetchRun,row.last_success_run_id) if row.last_success_run_id else None
+                summary['selected'] = (previous.result or {}).get('selected',0) if previous else 0
+                summary['retained_candidates'] = row.last_count
+                summary['unique'] = row.last_count
             row.consecutive_failures=0
             run=s.get(FetchRun,run_id)
             run.status,run.finished_at,run.result='succeeded',now(),summary

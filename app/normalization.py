@@ -147,6 +147,14 @@ def normalize(raw, source):
     state=STATES.get(state.casefold(),state.upper())
     if state not in set(STATES.values()):
         state=None
+    # Extract an explicit Australian state suffix only from the provider's
+    # project-location field, never from buyer names, contact addresses or timezones.
+    if state is None and raw.get('location'):
+        site=plain_text(raw['location'])
+        suffix=re.search(r'(?:^|[,\s])('+'|'.join(re.escape(x) for x in list(STATES)+list(STATES.values()))+
+                         r')(?:[,\s]+\d{4})?(?:[,\s]+Australia)?\s*$',site,re.I)
+        if suffix:
+            state=STATES.get(suffix.group(1).casefold(),suffix.group(1).upper())
     categories=raw.get('categories') or []
     if isinstance(categories,str):
         categories=[categories]
