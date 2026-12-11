@@ -1,36 +1,78 @@
-# REST API
+# TEC Tender API V2 integration contract
 
-Base `http://127.0.0.1:8080`. Swagger at `/docs/` and OpenAPI JSON at `/api/openapi.json`. Health and docs public; other endpoints require `Authorization: Bearer <key>`. Admin key can read and collect. Read key cannot collect or see raw payload. Keys are service-level credentials; do not put them in a public frontend bundle. Use a trusted server-to-server integration, or add user authentication in a subsequent version.
+Production base URL: `https://tenderai.ampecportal.com`. Local base: `http://127.0.0.1:8080`. The complete, generated OpenAPI schema is in `openapi.json` and served at `/api/openapi.json`. Interactive Swagger: `/docs/`.
 
-| Method | Path | Access | Result |
-|---|---|---|---|
-| GET | /api/live | Public | Process alive |
-| GET | /api/health | Public | DB and three-table schema readiness, source sync |
-| GET | /api/sources | Read/Admin | All configured sources, availability, last result and next schedule |
-| GET | /api/sources/{source_id} | Read/Admin | Single source |
-| POST | /api/sources/{source_id}/test | Admin | Synchronous probe, coverage and sample; no writes |
-| POST | /api/sources/{source_id}/fetch | Admin | Synchronous collection and commit result |
-| POST | /api/fetch/all | Admin | Synchronous sequence, individual outcomes in results |
-| GET | /api/tenders | Read/Admin | Filtered cursor-paginated records |
-| GET | /api/tenders/latest | Read/Admin | Alias (newest IDs first) |
-| GET | /api/tenders/{id} | Read/Admin | Full description, documents and normalization metadata |
-| GET | /api/tenders/{id}/raw | Admin | Captured raw feed fields; exact response capture is CLI probe --save |
-| GET | /api/tenders/stats | Read/Admin | Counts of all saved records |
-| GET | /api/jobs | Read/Admin | Paginated run history |
-| GET | /api/jobs/{id} | Read/Admin | Run details |
-| GET | /api/fetch/logs | Read/Admin | Alias of /api/jobs |
-| GET | /api/fetch/jobs/{id} | Read/Admin | Alias of /api/jobs/{id} |
+## Response and authentication
 
-All POSTs require no body. Manual POST collection may take as long as the feed budget plus database commit, so use CLI/scheduler when a proxy has short timeouts. The API does not return an asynchronous job before it completes. A source already claimed returns HTTP 409. A source fetch failure returns 502 and a safe error message. `fetch/all` returns HTTP 200 with individual success/failure/busy results (inspect each). Connection/schema errors normally return 503. Wrong key 401; insufficient privileges 403; not found 404; invalid input 400.
+Success/error responses preserve the original envelope, with `status_code` and `message`. Single records and login results are under `result`. Paginated responses return `count` (this page), `has_more`, `next_cursor`, `results`. Use the HTTP status and envelope; do not assume all responses include `result`. 400 invalid input, 401 missing/expired/invalid auth, 403 insufficient permissions, 404 missing resource, 409 conflict or source not due, 429 rate limit, 502 upstream collection failure, 503 unavailable database/schema. Synchronous batch collection can return 200 even with individual failures; inspect each item.
 
-## Tender query filters
+Login:
+```http
+POST /api/auth/login
+Content-Type: application/json
 
-`q` (literal substring, <=200 chars); `source_id`; `state` (Australian code); `country`; `organisation` (exact); `category` (exact feed string); `status` (open, closed, cancelled, awarded, unknown); `closing_from` and `closing_to` (YYYY-MM-DD); `current_only` (true/false); `limit` (default min(50, configured maximum), maximum API_MAX_PAGE_SIZE); `cursor` (previous next_cursor). Sort is fixed by ID descending for safe keyset pagination. A date filter excludes records without a closing date. Unknown fields are null or empty arrays. `status=open` may include records not seen in the most recent feed unless `current_only=true`. That flag identifies membership in last successful *filtered* collection, not confirmed completeness or live status. Source freshness is separately exposed.
-
-Example (illustrative JSON only):
-
-```json
-{"status_code":200,"message":"OK","count":1,"has_more":false,"next_cursor":null,"results":[{"id":1,"source_id":"vendorpanel","external_id":"VP123","reference_no":"VP123","title":"Example tender","description":"Example only","organisation":null,"country":"Australia","state":null,"location":null,"categories":[],"published_at":null,"closing_at":null,"closing_date":null,"closing_precision":null,"status":"open","source_status":"open","tender_url":"https://example.org/notice/1","first_seen_at":"2026-12-10T00:00:00Z","last_seen_at":"2026-12-10T00:00:00Z","updated_at":"2026-12-10T00:00:00Z","seen_in_latest_collection":true}]}
+{"email":"admin@example.com","password":"your-private-passphrase"}
 ```
 
-Job filters: `source_id`, `status` (running, succeeded, failed), `limit`, `cursor`. Source configuration is read-only in the API; change local `.env`, sync sources, restart. CORS allows only explicit `CORS_ORIGINS`. It is not authentication.
+Example shape (not real tokens):
+```json
+{"status_code":200,"message":"OK","result":{"access_token":"ta_example","refresh_token":"tr_example","token_type":"Bearer","expires_in":900,"session_expires_at":"2099-01-01T00:00:00Z","user":{"id":1,"email":"admin@example.com","name":"TEC Administrator","role":"super_admin","active":true,"permissions":["tenders.read"]}}}
+```
+
+Send `Authorization: Bearer <access_token>` with every protected API call. `POST /api/auth/refresh` takes `{"refresh_token":"..."}` and rotates both tokens; serialize refresh calls (a reused token revokes the session). Replace both tokens atomically in the client. Access token lasts 15 minutes, session lasts at most 7 days. For Android use OS-backed secure storage and HTTPS; for a browser app prefer a trusted same-origin backend with secure HttpOnly cookies for its own session, not localStorage for long-lived credentials. Never ship static keys or a database password in frontend/mobile code. User sessions are enforced server-side. Logout revokes the current session; password change/reset, role change and deactivation revoke all sessions. Fixed roles and privileges are returned by the profile API. Legacy integration keys remain supported only where documented and cannot manage user accounts.
+
+## Tender list examples
+
+| Request | Behaviour |
+|---|---|
+| `/api/tenders` | Current default office view |
+| `/api/tenders?radius_enabled=false` | No radius restriction, other office defaults remain |
+| `/api/tenders?max_distance_km=100` | Replace default radius with 100 km |
+| `/api/tenders?include_unknown_location=true` | Also show unresolved/boundary-overlapping locations, not definitely outside |
+| `/api/tenders?scope=all` | Disable office default state/country/radius/electrical preferences, current open feed by default |
+| `/api/tenders?scope=all&current_only=false&status=all` | Every stored record, including history |
+| `/api/tenders?scope=all&electrical_only=true&state=NSW` | Explicit electrical NSW scope |
+| `/api/tenders?q=lighting&limit=25` | Search page, newest IDs first |
+| `/api/tenders?limit=25&cursor=123` | Next page, retaining the same filters |
+| `/api/tenders/review` | Saved needs-review classification queue |
+| `/api/tenders/rejected` | Saved rejected classification queue |
+
+`match_status` and `match_reason` describe the latest collection classification, not permanent eligibility. A row classified outside the former radius can appear in a larger radius query. Geographic bounds use straight-line distance from the configured office, not driving time. `location_verified` is evidence quality, not proof of an exact surveyed address; `distance_max_km` controls conservative inclusion. A missing feed record is not proof of closure. `current_only=true` means membership in the latest successful full feed (including 304 unchanged) for an enabled source. `last_seen_at` records last actual full-feed observation. All filters are SQL queries, not new provider calls. `current_open` stats represent the current configured default view; `current_all_open` counts all current open records. Classification counts are snapshots and can differ from the dynamic view.
+
+## Details and documents
+
+`GET /api/tenders/{id}` returns full plain-text feed description, dates, issuer, reference, source link, categories, location evidence and available document metadata. `specification_document_count` is the provider-declared count; `specification_documents_available` counts known distinct links; `specification_documents_missing` is a count gap, not an assertion that the files can be downloaded. `missing_fields` identifies gaps in the original feed. `detail_status=feed_only` or `supplemented`. No server-side fetching of arbitrary document URLs is implemented.
+
+Authorized estimators/admins may add additional scope/contact/submission notes and authorized HTTPS document links with `PATCH /api/tenders/{id}/details`. Example:
+```json
+{"project_scope":"Verified electrical scope from authorized tender documents","evidence":"Supplier portal document reviewed by estimator","documents":[{"url":"https://example.org/authorized-document.pdf","name":"Specification","kind":"specification","content_type":"application/pdf"}]}
+```
+The supplement persists independently of RSS updates. Only store links and content your organization is permitted to share internally; avoid signed URLs or URLs with embedded credentials. Render feed/supplement text as plain text, not arbitrary HTML. The document API does not proxy or bypass access control. Original tender links allow the user to review supplier-only documents through their authorized browser account. `PATCH /api/tenders/{id}/location` accepts explicit coordinates, state, site address and evidence; base coordinates must be configured. Verify the actual single project site before using manual verification. `DELETE` clears the manual override; the next full feed restores source location. `POST .../refresh` schedules the next eligible source refresh rather than scraping the tender page.
+
+## Routes (49 operations)
+
+| Method | Route | Access |
+|---|---|---|
+| GET | `/api/live`, `/api/health` | Public |
+| POST | `/api/auth/login`, `/api/auth/refresh`, `/api/auth/forgot-password`, `/api/auth/reset-password` | Public, rate limited |
+| GET | `/api/auth/me` | User |
+| POST | `/api/auth/logout`, `/api/auth/change-password` | User |
+| GET | `/api/tenders`, `/api/tenders/latest`, `/api/tenders/review`, `/api/tenders/rejected`, `/api/tenders/stats`, `/api/tenders/filters` | Read |
+| GET | `/api/tenders/{id}`, `/api/tenders/{id}/documents`, `/api/tenders/{id}/history` | Read |
+| GET | `/api/tenders/{id}/raw` | Admin / legacy admin |
+| PATCH | `/api/tenders/{id}/details`, `/api/tenders/{id}/location` | Estimator or admin |
+| DELETE | `/api/tenders/{id}/location` | Estimator or admin |
+| POST | `/api/tenders/{id}/refresh` | Admin user |
+| GET | `/api/favourites` | User |
+| PUT, DELETE | `/api/favourites/{id}` | User, own favourites |
+| GET | `/api/users`, `/api/users/{id}`, `/api/roles`, `/api/permissions`, `/api/audit-logs` | Admin user |
+| POST | `/api/users`, `/api/users/{id}/reset-password` | Admin user, hierarchy enforced |
+| PATCH | `/api/users/{id}` | Admin user, hierarchy enforced |
+| GET | `/api/sources`, `/api/sources/{source_id}` | Read |
+| PATCH | `/api/sources/{source_id}` | Admin user |
+| POST | `/api/sources/{source_id}/test`, `/api/sources/{source_id}/fetch`, `/api/fetch/all` | Admin / legacy admin |
+| GET | `/api/jobs`, `/api/jobs/{id}`, `/api/fetch/logs`, `/api/fetch/jobs/{id}` | Read |
+| GET | `/api/worker/status`, `/api/settings/filters`, `/api/settings/collection` | Read |
+| PATCH | `/api/settings/filters`, `/api/settings/collection` | Admin user |
+
+Read = authenticated user or enabled legacy integration read/admin key. User = per-user access token, never static key. Super admins can create admins; admins cannot manage other admins. Super-admin demotion/deactivation is reserved for reviewed offline maintenance. New user roles are fixed built-ins, not an editable role designer. Exact JSON bodies and response schemas are available in the OpenAPI file. Forgot-password always returns a generic acknowledgment; SMTP configuration is needed for emails, otherwise admins see a recovery request in audit logs.

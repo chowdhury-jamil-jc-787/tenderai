@@ -96,6 +96,12 @@ class SourceState(Base):
         String(500)
     )
 
+    feed_etag: Mapped[str | None] = mapped_column(String(512))
+    feed_last_modified: Mapped[str | None] = mapped_column(String(128))
+    feed_url: Mapped[str | None] = mapped_column(Text)
+    last_full_fetch_at: Mapped[datetime | None] = mapped_column(DateTime)
+    consecutive_failures: Mapped[int] = mapped_column(Integer, default=0, server_default='0', nullable=False)
+
     last_count: Mapped[int] = mapped_column(
         Integer,
         default=0,
@@ -333,6 +339,10 @@ class Tender(Base):
         nullable=False
     )
 
+    # V2 independent relevance and source-declared document metadata.
+    electrical_relevant: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    specification_document_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     # -----------------------------------------------------
     # Tender dates
     # -----------------------------------------------------
@@ -465,6 +475,8 @@ class Tender(Base):
 
         # NEW: Efficient classification filtering
         # and cursor-based pagination.
+
+        Index('ix_v2_tender_electrical_id', 'electrical_relevant', 'id'),
 
         Index(
             'ix_v1_tender_match_id',

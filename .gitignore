@@ -5,3 +5,11 @@ __pycache__/
 *.pyc
 *.sqlite*
 probe-output/
+.env.*
+!.env.example
+*.pem
+*.key
+*.db
+*.db-journal
+*.db-wal
+*.db-shm

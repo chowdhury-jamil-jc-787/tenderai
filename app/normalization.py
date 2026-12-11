@@ -166,7 +166,8 @@ def normalize(raw, source):
             'country':(plain_text(raw.get('country')) or 'Australia')[:80], 'state':state,
             'location':(plain_text(raw.get('location')) or '')[:512] or None,'categories':categories,
             'published_at':published,'closing_at':closing,'closing_date':closing_day,'expires_at':expires,'closing_precision':precision,
-            'status':status,'tender_url':link,'documents':docs}
+            'status':status,'tender_url':link,'documents':docs,
+            'specification_document_count': raw.get('specification_document_count') if type(raw.get('specification_document_count')) is int and 0 <= raw['specification_document_count'] <= 1000000 else None}
     result['content_hash']=digest(result)
     result['raw_payload']={'fields':raw.get('raw_payload',{}),'normalization':{'published_precision':pub_precision,'closing_precision':precision,'timezone':source.timezone}}
     return result

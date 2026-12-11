@@ -1,3 +1,5 @@
+> V2 note: provider catalog and adapter interfaces remain compatible. Collection now retains all valid records; source interval and enabled state may be changed through database-backed settings. Verify permission before enabling any source; do not automate authenticated or restricted pages. See ENGINEERING_NOTES.md and UPGRADE.md.
+
 # Public structured-source research
 
 Research date: 10 December 2026. Source names taken from the USER PASS sheet of the supplied tender login workbook. Credentials were not used or reproduced. The 11 entries are tracked separately even if a provider has overlapping notices.

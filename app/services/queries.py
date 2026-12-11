@@ -12,6 +12,7 @@ from app.models import (
 )
 from app.normalization import iso
 from app.errors import NotFound
+from app.models_v2 import TenderSupplement
 
 STATUSES = {'open', 'closed', 'cancelled', 'awarded', 'unknown'}
 STATES = {'ACT', 'NSW', 'NT', 'QLD', 'SA', 'TAS', 'VIC', 'WA'}
@@ -70,7 +71,7 @@ def tender_dict(row, current, detail=False, *, at=None):
     fields = ('id', 'source_id', 'external_id', 'reference_no', 'title',
               'organisation', 'country', 'state', 'location', 'categories',
               'tender_url', 'closing_precision', *LOCATION_FIELDS,
-              'match_status', 'match_reason')
+              'match_status', 'match_reason', 'electrical_relevant', 'specification_document_count')
     data = {k: getattr(row, k) for k in fields}
     data.update(
         description=row.description if detail else row.description[:400],
@@ -90,7 +91,14 @@ def tender_dict(row, current, detail=False, *, at=None):
     if detail:
         data.update(documents=row.documents,
                     normalization=row.raw_payload.get('normalization', {}),
-                    location_details=row.location_details)
+                    location_details=row.location_details,
+                    detail_source='structured_feed',
+                    detail_status='feed_only',
+                    specification_documents_available=len(row.documents or []),
+                    specification_documents_missing=(max(0, row.specification_document_count-len(row.documents or []))
+                        if row.specification_document_count is not None else None),
+                    missing_fields=[key for key in ('location', 'organisation', 'closing_at', 'tender_url', 'specification_document_count') if getattr(row,key) is None],
+                    detail_last_synced_at=iso(row.last_seen_at))
     return data
 
 
@@ -110,6 +118,8 @@ def source_dict(source, row):
             'last_success_at': iso(row.last_success_at) if row else None,
             'last_attempt_at': iso(row.last_attempt_at) if row else None,
             'last_error': row.last_error if row else None,
+            'last_full_fetch_at': iso(row.last_full_fetch_at) if row else None,
+            'consecutive_failures': row.consecutive_failures if row else 0,
             'last_count': row.last_count if row else 0,
             'next_fetch_at': iso(row.next_fetch_at) if row else None,
             'active_run_id': row.active_run_id if row else None,
@@ -189,37 +199,70 @@ def _strict_deadline(cfg):
             and not cfg.include_unknown)
 
 
-def tender_query(s, args, cfg=None, *, at=None, match_status=MATCH_CONFIRMED):
-    # Classification is selected by the server-side endpoint, never by a
-    # caller-supplied query parameter. Historical queries stay in that class.
-    if match_status not in MATCH_STATUSES:
+def tender_query(s, args, cfg=None, *, at=None, match_status=None):
+    if match_status is not None and match_status not in MATCH_STATUSES:
         raise ValueError('Invalid match classification')
     at = now() if at is None else at
     q = (select(Tender, current_expr().label('is_current'))
          .join(SourceState, SourceState.id == Tender.source_id)
-         .options(defer(Tender.raw_payload), defer(Tender.documents),
-                  defer(Tender.location_details))
-         .where(Tender.match_status == match_status))
-
-    # Default to current records in the requested classification.
-    # Explicit current_only=false opts into older records of that class.
+         .options(defer(Tender.raw_payload), defer(Tender.documents), defer(Tender.location_details)))
+    requested_class = args.get('match_status')
+    if requested_class and requested_class != 'all' and requested_class not in MATCH_STATUSES:
+        raise ValueError('Invalid match_status')
+    if match_status and requested_class not in (None, '', 'all', match_status):
+        raise ValueError('This endpoint has a fixed match classification')
+    if match_status or (requested_class and requested_class != 'all'):
+        q = q.where(Tender.match_status == (match_status or requested_class))
+    scope = args.get('scope', 'default')
+    if scope not in ('default', 'all'):
+        raise ValueError('scope must be default or all')
+    defaults = scope == 'default' and match_status is None and cfg is not None
     current = boolean(args.get('current_only', 'true'), 'current_only')
     if current:
-        q = _current_scope(q, cfg, match_status=match_status)
-
-    for key, column in [('source_id', Tender.source_id), ('country', Tender.country),
-                        ('organisation', Tender.organisation)]:
+        q = _current_scope(q, cfg, match_status=MATCH_NEEDS_REVIEW)  # membership only
+    for key, column in [('source_id', Tender.source_id), ('organisation', Tender.organisation)]:
         if args.get(key):
             q = q.where(column == args[key])
+    include_unknown = boolean(args.get('include_unknown_location', str(cfg.include_unknown if defaults else False)), 'include_unknown_location')
     state = args.get('state')
-    if state:
-        if state.upper() not in STATES:
-            raise ValueError('Invalid state code')
-        q = q.where(Tender.state == state.upper())
-
-    status = args.get('status') or ('open' if current else None)
-    if status:
-        q = _status_filter(q, status, at, require_deadline=(current and _strict_deadline(cfg)))
+    states = [] if state == 'all' else [state.upper()] if state else list(cfg.states) if defaults else []
+    if any(x not in STATES for x in states):
+        raise ValueError('Invalid state code')
+    if states:
+        cond = Tender.state.in_(states)
+        q = q.where(or_(cond, Tender.state.is_(None)) if include_unknown else cond)
+    country = args.get('country')
+    if country is None and defaults:
+        country = cfg.country
+    if country and country.lower() != 'all':
+        country = country.strip().casefold()
+        aliases = ['australia','au','aus'] if country in {'australia','au','aus'} else [country]
+        q = q.where(func.lower(Tender.country).in_(aliases))
+    electrical = boolean(args.get('electrical_only', str(cfg.electrical_only if defaults else False)), 'electrical_only')
+    if electrical:
+        q = q.where(Tender.electrical_relevant.is_(True))
+    status = args.get('status')
+    if status and status != 'all':
+        q = _status_filter(q, status, at)
+    elif status != 'all' and current:
+        statuses = list(cfg.statuses) if defaults and cfg.statuses else ['open']
+        q = q.where(status_expr(at).in_(statuses))
+        if defaults and electrical and not include_unknown and statuses == ['open']:
+            q = q.where(Tender.expires_at.is_not(None))
+    radius_enabled = boolean(args.get('radius_enabled', 'true' if args.get('max_distance_km') is not None or (defaults and cfg.radius_km > 0) else 'false'), 'radius_enabled')
+    if radius_enabled:
+        radius = bounded_float(args.get('max_distance_km', cfg.radius_km if cfg and cfg.radius_km > 0 else 25), 'max_distance_km', 0, 20000)
+        inside = and_(Tender.location_verified.is_(True), Tender.distance_min_km >= 0,
+            Tender.distance_min_km <= Tender.distance_km, Tender.distance_km <= Tender.distance_max_km,
+            Tender.distance_max_km <= radius)
+        if include_unknown:
+            # Unknown/unverified/boundary-spanning locations, not definitely outside.
+            inside = or_(inside, and_(or_(Tender.location_verified.is_(False), Tender.distance_max_km.is_(None), Tender.distance_max_km > radius),
+                                       or_(Tender.distance_min_km.is_(None), Tender.distance_min_km <= radius)))
+        q = q.where(inside)
+    elif args.get('max_distance_km') is not None:
+        # Validate even when a caller explicitly disables the radius.
+        bounded_float(args['max_distance_km'], 'max_distance_km', 0, 20000)
 
     lower = validate_date(args['closing_from'], 'closing_from') if args.get('closing_from') else None
     upper = validate_date(args['closing_to'], 'closing_to') if args.get('closing_to') else None
@@ -233,11 +276,6 @@ def tender_query(s, args, cfg=None, *, at=None, match_status=MATCH_CONFIRMED):
     if args.get('location_verified') is not None:
         verified = boolean(args['location_verified'], 'location_verified')
         q = q.where(Tender.location_verified.is_(verified))
-    if args.get('max_distance_km') is not None:
-        radius = bounded_float(args['max_distance_km'], 'max_distance_km', 0, 20000)
-        # Use the conservative upper distance bound, not the suburb centre.
-        q = q.where(Tender.location_verified.is_(True),
-                    Tender.distance_max_km >= 0, Tender.distance_max_km <= radius)
 
     reason = args.get('match_reason')
     if reason:
@@ -264,7 +302,7 @@ def tender_query(s, args, cfg=None, *, at=None, match_status=MATCH_CONFIRMED):
     return q
 
 
-def list_tenders(db, cfg, args, *, match_status=MATCH_CONFIRMED):
+def list_tenders(db, cfg, args, *, match_status=None):
     limit, cursor = pagination(args, cfg)
     at = now()
     with db.transaction() as s:
@@ -295,7 +333,25 @@ def tender_detail(db, tender_id, raw=False):
                          .where(Tender.id == tender_id)).first()
         if item is None:
             raise NotFound('Tender not found')
-        return item[0].raw_payload if raw else tender_dict(*item, detail=True)
+        if raw:
+            return item[0].raw_payload
+        result = tender_dict(*item, detail=True)
+        extra = s.get(TenderSupplement, tender_id)
+        if extra:
+            result['supplement'] = extra.data
+            result['supplement_updated_at'] = iso(extra.updated_at)
+            result['detail_status'] = 'supplemented'
+            documents = {doc['url']:doc for doc in result['documents'] or [] if isinstance(doc,dict) and doc.get('url')}
+            for doc in extra.data.get('documents', []):
+                documents[doc['url']] = doc
+            result['documents'] = list(documents.values())
+            result['specification_documents_available'] = len(documents)
+            declared = result['specification_document_count']
+            result['specification_documents_missing'] = max(0, declared-len(documents)) if declared is not None else None
+        else:
+            result['supplement'] = None
+            result['supplement_updated_at'] = None
+        return result
 
 
 def list_runs(db, cfg, args):
@@ -353,21 +409,21 @@ def stats(db, cfg=None):
                            .join(SourceState, SourceState.id == Tender.source_id)
                            .where(current_expr()))
 
-        # Keep the confirmed count consistent with GET /api/tenders.
-        q = (select(Tender.source_id, func.count(Tender.id),
-                    func.sum(case((Tender.location_verified.is_(True), 1), else_=0)))
-             .join(SourceState, SourceState.id == Tender.source_id)
-             .where(Tender.match_status == MATCH_CONFIRMED))
-        q = _current_scope(q, cfg, match_status=MATCH_CONFIRMED)
-        q = _status_filter(q, 'open', at, require_deadline=_strict_deadline(cfg))
-        open_rows = s.execute(q.group_by(Tender.source_id)).all()
-        current_by_source = {source: count for source, count, _ in open_rows}
+        # Dynamic default match count uses the same predicates as the list.
+        default_scope = tender_query(s, {}, cfg, at=at).with_only_columns(
+            Tender.source_id, Tender.id, Tender.location_verified).subquery()
+        open_rows = s.execute(select(default_scope.c.source_id, func.count(default_scope.c.id),
+            func.sum(case((default_scope.c.location_verified.is_(True),1),else_=0)))
+            .group_by(default_scope.c.source_id)).all()
+        current_by_source = {source: count for source,count,_ in open_rows}
         confirmed = sum(current_by_source.values())
+        all_open = tender_query(s, {'scope':'all','status':'open'}, cfg, at=at).with_only_columns(Tender.id).subquery()
+        current_all_open = s.scalar(select(func.count()).select_from(all_open))
 
         # Review/rejected records intentionally bypass confirmed geography.
         # Unclassified migration records are counted but not exposed as
         # confirmed or as reviewed candidates by the normal list endpoints.
-        other_classes = (MATCH_NEEDS_REVIEW, MATCH_REJECTED, MATCH_UNCLASSIFIED)
+        other_classes = (MATCH_CONFIRMED, MATCH_NEEDS_REVIEW, MATCH_REJECTED, MATCH_UNCLASSIFIED)
         q = (select(Tender.match_status, func.count(Tender.id))
              .join(SourceState, SourceState.id == Tender.source_id)
              .where(Tender.match_status.in_(other_classes)))
@@ -384,11 +440,13 @@ def stats(db, cfg=None):
             'by_source': by_source,
             'seen_in_latest_collection': current,
             'current_open': confirmed,
+            'current_all_open': current_all_open,
+            'electrical_total': s.scalar(select(func.count(Tender.id)).where(Tender.electrical_relevant.is_(True))),
             'current_open_by_source': current_by_source,
             'current_open_location_verified': sum(int(verified or 0) for _, _, verified in open_rows),
             'by_match_status': by_match_status,
             'current_classification_counts': {
-                MATCH_CONFIRMED: confirmed,
+                MATCH_CONFIRMED: others.get(MATCH_CONFIRMED, 0),
                 MATCH_NEEDS_REVIEW: review,
                 MATCH_REJECTED: rejected,
                 MATCH_UNCLASSIFIED: unclassified,
@@ -396,5 +454,5 @@ def stats(db, cfg=None):
             'current_needs_review': review,
             'current_rejected': rejected,
             'current_unclassified': unclassified,
-            'current_candidates': confirmed + review + rejected,
+            'current_candidates': others.get(MATCH_CONFIRMED, 0) + review + rejected,
         }

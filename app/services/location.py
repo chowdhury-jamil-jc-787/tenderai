@@ -456,6 +456,13 @@ class LocationResolver:
 
     def _named_place(self, name, record, base):
         reviewed = REVIEWED_FACILITIES.get((compact(record.get('organisation')), name))
+        # A unique gazetteer point alone is not proof that an unqualified
+        # facility name in a tender refers to NSW. Require independent state
+        # evidence unless a documented issuer/facility association was reviewed.
+        if not reviewed and state_code(record.get('state')) != 'NSW':
+            title_location = plain_text(record.get('title')) + ' ' + plain_text(record.get('location'))
+            if not END_STATE.search(title_location):
+                return None, 'named_place_state_unverified'
         names = reviewed['names'] if reviewed else (name,)
         results = self._gazetteer(names, PARK_FEATURES)
         if results is None or not results:

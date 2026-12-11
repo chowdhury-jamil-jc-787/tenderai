@@ -256,6 +256,14 @@ def split_vendorpanel_description(description):
 # VENDORPANEL ADAPTER
 # =========================================================
 
+def specification_count(description):
+    """Declared count, not a claim that document URLs are available."""
+    value = label_value(plain_text(description, multiline=True), r'Specification Docs')
+    if value and re.fullmatch(r'[0-9]{1,6}', value):
+        return int(value)
+    return None
+
+
 class VendorPanelAdapter(RSSAdapter):
     """
     Official VendorPanel public RSS adapter.
@@ -269,6 +277,8 @@ class VendorPanelAdapter(RSSAdapter):
             row.get('description') or '',
             multiline=True,
         )
+
+        row['specification_document_count'] = specification_count(description)
 
         scope, metadata = (
             split_vendorpanel_description(

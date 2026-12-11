@@ -1,0 +1,39 @@
+"""Run against a disposable MySQL database in CI only, never production."""
+import os
+from dataclasses import replace
+import pytest
+from sqlalchemy.engine import make_url
+from sqlalchemy import inspect, select
+from app.db import Database, Base
+from app.models import Tender
+from app.services import collector, accounts, queries
+from test_v2 import raw, Feed
+
+
+def test_mysql_additive_upgrade_and_auth(cfg):
+    value=os.getenv('TEST_MYSQL_URL')
+    if not value: pytest.skip('Disposable MySQL CI service is not configured')
+    url=make_url(value)
+    if url.get_backend_name()!='mysql' or url.database!='tender_test' or url.host not in ('127.0.0.1','localhost'):
+        pytest.fail('Integration DB must be a local disposable tender_test database')
+    cfg=replace(cfg,database_url=url)
+    db=Database(cfg)
+    try:
+        db.initialize(); collector.sync_sources(db,cfg)
+        assert collector.collect(db,cfg,'vendorpanel',adapter=Feed([raw(specification_document_count=2)]))['status']=='succeeded'
+        saved=queries.list_tenders(db,cfg,{})['results'][0]['id']
+        with db.engine.begin() as connection:
+            connection.exec_driver_sql('ALTER TABLE ti_v1_tenders DROP COLUMN specification_document_count')
+            connection.exec_driver_sql('ALTER TABLE ti_v1_sources DROP COLUMN feed_etag')
+        db.initialize(); db.initialize()
+        assert queries.tender_detail(db,saved)['id']==saved
+        assert 'specification_document_count' in {c['name'] for c in inspect(db.engine).get_columns('ti_v1_tenders')}
+        assert collector.collect(db,cfg,'vendorpanel',adapter=Feed([raw(specification_document_count=2)]))['status']=='succeeded'
+        assert queries.list_tenders(db,cfg,{'category':'Electrical'})['count']==1
+        with db.transaction() as s: accounts.new_user(s,'mysql-fixture@example.com','Fixture','secure-test-passphrase','viewer')
+        pair=accounts.login(db,'mysql-fixture@example.com','secure-test-passphrase')
+        assert accounts.authenticate(db,pair['access_token'])['role']=='viewer'
+        rotated=accounts.refresh(db,pair['refresh_token']); assert accounts.authenticate(db,rotated['access_token'])
+    finally:
+        # This URL is guarded above; it is the isolated CI test database only.
+        Base.metadata.drop_all(db.engine); db.engine.dispose()

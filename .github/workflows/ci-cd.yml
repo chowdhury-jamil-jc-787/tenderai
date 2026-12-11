@@ -21,7 +21,24 @@ jobs:
   test:
     name: Validate and test
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci-only-root-password
+          MYSQL_DATABASE: tender_test
+          MYSQL_USER: tender_test
+          MYSQL_PASSWORD: ci-only-test-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    env:
+      TEST_MYSQL_URL: mysql+pymysql://tender_test:ci-only-test-password@127.0.0.1:3306/tender_test?charset=utf8mb4
 
     steps:
 
@@ -35,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          if git ls-files | grep -E '(^|/)(\.env($|\.(local|production|development|test)$)|\.venv/|probe-output/|__pycache__/|\.pytest_cache/|[^/]+\.(pem|key|pyc|sqlite|sqlite3)$)'; then
+          if git ls-files | grep -E '(^|/)(\.env($|\.)|\.venv/|probe-output/|__pycache__/|\.pytest_cache/|[^/]+\.(pem|key|pyc|sqlite|sqlite3|db)$)' | grep -vE '(^|/)\.env\.example$'; then
             echo 'Remove private or generated files from Git.'
             exit 1
           fi
@@ -59,7 +76,7 @@ jobs:
 
       - name: Run automated tests
         run: |
-          python -c 'import flask, flask_swagger_ui, waitress, pymysql'
+          python -c 'import flask, flask_swagger_ui, waitress, pymysql, argon2'
           python -m pytest -q
 
   # =====================================================
@@ -494,7 +511,9 @@ jobs:
               "/api/tenders/review",
               "/api/tenders/rejected",
               "/api/tenders/stats",
-          )
+              "/api/tenders/filters",
+              "/api/worker/status",
+          ) if cfg.legacy_keys_enabled else ("/api/health",)
 
           for attempt in range(12):
 
@@ -523,10 +542,20 @@ jobs:
                               )
 
                           if endpoint == "/api/health":
-                              if data.get("result", {}).get("schema") != "ready":
+                              if (data.get("result", {}).get("schema") != "ready"
+                                      or data.get("result", {}).get("api_version") != "2.0.0"):
                                   raise RuntimeError("Database not ready")
 
+                          if endpoint == "/api/worker/status" and not data.get("result", {}).get("healthy"):
+                              raise RuntimeError("Worker heartbeat not ready")
                           print(f"PASS: {endpoint}")
+
+                      spec = client.get("/api/openapi.json")
+                      spec.raise_for_status()
+                      if spec.json().get("info", {}).get("version") != "2.0.0":
+                          raise RuntimeError("Unexpected OpenAPI version")
+                      if not cfg.legacy_keys_enabled and client.get("/api/tenders").status_code != 401:
+                          raise RuntimeError("Legacy API key unexpectedly accepted")
 
                   break
 
@@ -552,7 +581,8 @@ jobs:
 
               response.raise_for_status()
 
-              if response.json().get("result", {}).get("schema") != "ready":
+              if (response.json().get("result", {}).get("schema") != "ready"
+                      or response.json().get("result", {}).get("api_version") != "2.0.0"):
                   raise RuntimeError("Public HTTPS health check failed")
 
               private_paths = (

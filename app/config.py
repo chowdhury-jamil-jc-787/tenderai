@@ -410,6 +410,11 @@ class Settings:
     base_latitude: float | None = None
     base_longitude: float | None = None
 
+    # Provider approval is required before one-minute external polling.
+    vendorpanel_min_interval: int = 3600
+    legacy_keys_enabled: bool = True
+    geo_checks_per_run: int = 12
+
     # =====================================================
     # LOAD CONFIGURATION
     # =====================================================
@@ -885,7 +890,10 @@ class Settings:
 
             base_latitude=base_latitude,
 
-            base_longitude=base_longitude
+            base_longitude=base_longitude,
+            vendorpanel_min_interval=number('VENDORPANEL_MIN_INTERVAL_SECONDS', 3600, 60, 86400),
+            legacy_keys_enabled=flag('LEGACY_API_KEYS_ENABLED', True),
+            geo_checks_per_run=number('GEO_CHECKS_PER_RUN', 12, 0, 1000)
         )
 
 

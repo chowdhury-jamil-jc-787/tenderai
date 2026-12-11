@@ -1,3 +1,5 @@
+> V2 note: provider catalog and adapter interfaces remain compatible. Collection now retains all valid records; source interval and enabled state may be changed through database-backed settings. Verify permission before enabling any source; do not automate authenticated or restricted pages. See ENGINEERING_NOTES.md and UPGRADE.md.
+
 # Reusing adapters for a new verified public source
 
 All runtime source definitions are in `SOURCES_JSON` in `.env` (single-quoted one-line JSON array). Never paste login credentials into this list; V1 is public structured interfaces only. Do not use undocumented internal UI endpoints or HTML scraping. Confirm permission and endpoint documentation. Set `enabled=false` until its probe succeeds.

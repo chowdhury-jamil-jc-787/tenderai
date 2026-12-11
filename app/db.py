@@ -343,7 +343,8 @@ class Database:
 
     def initialize(self):
 
-        from app.models import Tender
+        from app.models import Tender, SourceState
+        from app import models_v2  # register additive tables
 
         table = Tender.__table__
 
@@ -411,6 +412,16 @@ class Database:
                 table
             )
 
+            self._add_missing_columns(connection, table,
+                ('electrical_relevant', 'specification_document_count'), 'V2 tender')
+            self._add_missing_columns(connection, SourceState.__table__,
+                ('feed_etag', 'feed_last_modified', 'feed_url', 'last_full_fetch_at',
+                 'consecutive_failures'), 'V2 source')
+
+            for idx in table.indexes:
+                if idx.name == 'ix_v2_tender_electrical_id':
+                    idx.create(connection, checkfirst=True)
+
             # Create and verify classification index.
 
             self._ensure_match_index(
@@ -418,3 +429,33 @@ class Database:
                 table,
                 index
             )
+        # Existing V1 records retain identity, dates and classification. Backfill
+        # only missing relevance; document counts can be absent in old payloads.
+        from app.services.filters import electrical_match
+        from app.adapters.providers import specification_count
+        from types import SimpleNamespace
+        from sqlalchemy import select
+        while True:
+            with self.transaction() as session:
+                rows = list(session.scalars(select(Tender).where(
+                    Tender.electrical_relevant.is_(None)).order_by(Tender.id).limit(250)))
+                if not rows:
+                    break
+                for row in rows:
+                    row.electrical_relevant = electrical_match({
+                        'title': row.title, 'description': row.description,
+                        'categories': row.categories}, SimpleNamespace(categories=()))
+                    if row.specification_document_count is None:
+                        fields = (row.raw_payload or {}).get('fields', {})
+                        for key in ('description', 'encoded', 'summary', 'content'):
+                            entries = fields.get(key, []) if isinstance(fields, dict) else []
+                            for entry in entries if isinstance(entries, list) else []:
+                                count = specification_count(entry.get('text', '')) if isinstance(entry, dict) else None
+                                if count is not None:
+                                    row.specification_document_count = count
+                                    break
+                            if row.specification_document_count is not None:
+                                break
+
+        from app.services.settings_service import initialize
+        initialize(self)

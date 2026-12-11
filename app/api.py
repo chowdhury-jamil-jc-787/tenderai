@@ -3,12 +3,12 @@
 from functools import wraps
 from hmac import compare_digest
 
-from flask import Blueprint, jsonify, request, current_app
+from flask import Blueprint, jsonify, request, current_app, g
 from sqlalchemy import select
 
 from app.models import SourceState, Tender, FetchRun
 from app.errors import FetchError, BusyError, NotFound
-from app.services import collector, queries
+from app.services import collector, queries, accounts, settings_service
 
 
 bp = Blueprint('api', __name__, url_prefix='/api')
@@ -19,10 +19,10 @@ bp = Blueprint('api', __name__, url_prefix='/api')
 # =========================================================
 
 def context():
-    return (
-        current_app.extensions['tender_db'],
-        current_app.config['TENDER_SETTINGS'],
-    )
+    db = current_app.extensions['tender_db']
+    if 'effective_cfg' not in g:
+        g.effective_cfg = settings_service.effective_config(db, current_app.config['TENDER_SETTINGS'])
+    return db, g.effective_cfg
 
 
 def response(message='OK', status=200, **data):
@@ -37,52 +37,36 @@ def response(message='OK', status=200, **data):
 # AUTHENTICATION
 # =========================================================
 
-def auth(admin=False):
-
+def auth(admin=False, *, permission=None, user_only=False):
+    """Existing static integration keys can be disabled; user RBAC is enforced.
+    Static keys can never manage user accounts or create authenticated sessions.
+    """
     def decorator(fn):
-
         @wraps(fn)
         def wrapped(*a, **kw):
-
-            _, cfg = context()
-
-            header = request.headers.get(
-                'Authorization', ''
-            )
-
-            prefix, _, key = header.partition(' ')
-
-            # Compare bytes to support non-ASCII input safely.
-
-            key = key.encode('utf-8')
-
-            if prefix.lower() != 'bearer' or not key:
-                return response(
-                    'Bearer API key required', 401
-                )
-
-            is_admin = compare_digest(
-                key, cfg.admin_key.encode()
-            )
-
-            is_read = compare_digest(
-                key, cfg.read_key.encode()
-            )
-
-            if not (is_admin or is_read):
-                return response(
-                    'Invalid API key', 401
-                )
-
-            if admin and not is_admin:
-                return response(
-                    'Admin API key required', 403
-                )
-
-            return fn(*a, **kw)
-
+            db = current_app.extensions['tender_db']
+            cfg = current_app.config['TENDER_SETTINGS']
+            prefix, _, token = request.headers.get('Authorization', '').partition(' ')
+            if prefix.lower() != 'bearer' or not token or len(token) > 1024:
+                return response('Bearer access token or API key required', 401)
+            principal = accounts.authenticate(db, token)
+            required = permission or ('collection.run' if admin else 'tenders.read')
+            if principal:
+                if required not in principal['permissions']:
+                    return response('Insufficient permissions', 403)
+                g.principal = principal
+                return fn(*a, **kw)
+            if not user_only and cfg.legacy_keys_enabled:
+                key = token.encode('utf-8')
+                is_admin = compare_digest(key, cfg.admin_key.encode())
+                is_read = compare_digest(key, cfg.read_key.encode())
+                if is_admin or is_read:
+                    if (admin or required != 'tenders.read') and not is_admin:
+                        return response('Admin API key required', 403)
+                    g.principal = {'id': None, 'role': 'integration', 'permissions': []}
+                    return fn(*a, **kw)
+            return response('Invalid or expired credentials', 401)
         return wrapped
-
     return decorator
 
 
@@ -102,9 +86,12 @@ def live():
 def health():
 
     db, cfg = context()
+    from app.models_v2 import User, UserSession, AppSetting, WorkerState, TenderRevision, LocationCache, Favourite, RefreshGrant, PasswordReset, RateBucket, AuditLog, TenderSupplement
 
     with db.transaction() as s:
 
+        for model in (User, UserSession, AppSetting, WorkerState, TenderRevision, LocationCache, Favourite, RefreshGrant, PasswordReset, RateBucket, AuditLog, TenderSupplement):
+            s.execute(select(model.__table__).limit(0))
         registered = set(
             s.scalars(select(SourceState.id))
         )
@@ -125,6 +112,8 @@ def health():
                 Tender.location_details,
                 Tender.match_status,
                 Tender.match_reason,
+                Tender.electrical_relevant,
+                Tender.specification_document_count,
             ).limit(1)
         ).first()
 
@@ -143,6 +132,7 @@ def health():
 
         result={
             'database': 'connected',
+            'api_version': '2.0.0',
             'schema': (
                 'ready'
                 if ready
@@ -198,10 +188,11 @@ def source(source_id):
 # =========================================================
 
 @bp.post('/sources/<source_id>/test')
-@auth(admin=True)
+@auth(admin=True, permission='sources.manage')
 def probe(source_id):
 
-    _, cfg = context()
+    db, cfg = context()
+    accounts.rate_limit(db, 'source-probe', source_id, 1, cfg.sources[source_id].interval_seconds if source_id in cfg.sources else 3600)
 
     return response(
         result=collector.probe(
@@ -385,7 +376,7 @@ def tender(id):
 
 
 @bp.get('/tenders/<int:id>/raw')
-@auth(admin=True)
+@auth(admin=True, permission='raw.read')
 def raw(id):
 
     db, _ = context()

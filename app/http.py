@@ -17,6 +17,9 @@ log = logging.getLogger(__name__)
 class Response:
     body: bytes
     url: str
+    status: int = 200
+    etag: str | None = None
+    last_modified: str | None = None
 
 
 def retry_after(value):
@@ -70,7 +73,7 @@ class FeedClient:
         except (ValueError, socket.gaierror, httpx.InvalidURL):
             raise FetchError('Invalid source URL or DNS resolution failed') from None
 
-    def get(self, url, accept):
+    def get(self, url, accept, validators=None):
         seen = set()
         for hop in range(6):
             target = self.validate(url)
@@ -84,7 +87,7 @@ class FeedClient:
                 time.sleep(pause)
             self.last_request = time.monotonic()
             try:
-                with self.client.stream('GET',target,headers={'Accept':accept},timeout=min(self.cfg.http_timeout,self.remaining())) as response:
+                with self.client.stream('GET',target,headers={'Accept':accept, **(validators or {} if hop == 0 else {})},timeout=min(self.cfg.http_timeout,self.remaining())) as response:
                     self.remaining()
                     status = response.status_code
                     if status in {301,302,303,307,308}:
@@ -93,6 +96,8 @@ class FeedClient:
                             raise FetchError('Redirect missing Location or limit exceeded')
                         url = urljoin(str(response.url),location)
                         continue
+                    if status == 304 and validators and hop == 0:
+                        return Response(b'', str(response.url), 304)
                     if status != 200:
                         raise FetchError(f'HTTP {status}: source refused or did not return a complete response',retry_after(response.headers.get('retry-after')))
                     # Ask for identity encoding; decoded bytes are still checked if server compresses.
@@ -107,7 +112,8 @@ class FeedClient:
                         body.extend(chunk)
                     self.remaining()
                     log.info('HTTP source=%s status=200 bytes=%d',self.source.id,len(body))
-                    return Response(bytes(body),str(response.url))
+                    return Response(bytes(body),str(response.url),200,
+                        response.headers.get('etag'), response.headers.get('last-modified'))
             except httpx.HTTPError as exc:
                 raise FetchError(f'HTTP network error ({type(exc).__name__})') from None
         raise FetchError('Redirect limit exceeded')

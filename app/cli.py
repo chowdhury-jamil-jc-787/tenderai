@@ -7,7 +7,7 @@ import time
 from app.config import settings
 from app.db import Database
 from app.errors import BusyError, safe_error
-from app.services import collector,queries
+from app.services import collector,queries,accounts,settings_service
 
 log=logging.getLogger(__name__)
 
@@ -17,7 +17,7 @@ def print_json(data):
 
 
 def parser():
-    p=argparse.ArgumentParser(description='Tender API V1')
+    p=argparse.ArgumentParser(description='TEC Tender API V2')
     sub=p.add_subparsers(dest='command',required=True)
     for name in ['init','sync-sources','sources','fetch-all','worker','serve','stats']:
         sub.add_parser(name)
@@ -31,6 +31,16 @@ def parser():
     jobs.add_argument('--limit',type=int,default=10)
     job=sub.add_parser('job')
     job.add_argument('id',type=int)
+    user=sub.add_parser('create-user',help='Create an internal user; password is entered privately')
+    user.add_argument('--email',required=True)
+    user.add_argument('--name',required=True)
+    user.add_argument('--role',choices=tuple(accounts.ROLES),default='super_admin')
+    reset=sub.add_parser('reset-user-password',help='Offline administrator password recovery')
+    reset.add_argument('--email',required=True)
+    source=sub.add_parser('configure-source',help='Change interval/enable without restarting the worker')
+    source.add_argument('source_id')
+    source.add_argument('--interval',type=int)
+    source.add_argument('--enabled',choices=['true','false'])
     return p
 
 
@@ -50,16 +60,45 @@ def main():
             print_json(collector.probe(cfg,args.source_id,capture=capture if args.save else None))
             return 0
         db=Database(cfg)
+        if args.command not in ('init', 'sync-sources'):
+            cfg=settings_service.effective_config(db,cfg)
         if args.command=='init':
             db.initialize()
             print(f'Database ready; {collector.sync_sources(db,cfg)} sources registered.',flush=True)
         elif args.command=='sync-sources':
             print(f'Synced {collector.sync_sources(db,cfg)} sources.',flush=True)
+        elif args.command in ('create-user','reset-user-password'):
+            import getpass
+            from sqlalchemy import select
+            from app.models_v2 import User
+            password=getpass.getpass('Password (15-128 characters): ')
+            if password!=getpass.getpass('Confirm password: '):
+                raise ValueError('Passwords do not match')
+            accounts.password_value(password)
+            with db.transaction() as s:
+                if args.command=='create-user':
+                    result=accounts.new_user(s,args.email,args.name,password,args.role)
+                else:
+                    user=s.scalar(select(User).where(User.email==accounts.email_value(args.email)).with_for_update())
+                    if user is None: raise ValueError('User not found')
+                    user.password_hash=accounts.PH.hash(password)
+                    accounts.revoke_all(s,user.id)
+                    accounts.audit(s,None,'auth.offline_password_reset',user_id=user.id)
+                    result=accounts.user_dict(user)
+            print_json(result)
+        elif args.command=='configure-source':
+            changes={}
+            if args.interval is not None: changes['interval_seconds']=args.interval
+            if args.enabled is not None: changes['enabled']=args.enabled
+            with db.transaction() as s:
+                values=settings_service.set_source(s,cfg,args.source_id,changes)
+                accounts.audit(s,None,'source.cli_configured',source_id=args.source_id,fields=list(changes))
+            print_json(values)
         elif args.command=='serve':
             from waitress import serve
             from app.main import create_app
             print(f'API documentation: http://{cfg.host}:{cfg.port}/docs/',flush=True)
-            serve(create_app(cfg,db),host=cfg.host,port=cfg.port,threads=cfg.web_threads)
+            serve(create_app(settings(),db),host=cfg.host,port=cfg.port,threads=cfg.web_threads)
         elif args.command=='sources':
             print_json(queries.list_sources(db,cfg))
         elif args.command=='stats':
@@ -86,19 +125,38 @@ def main():
                     print_json(result)
             return int(any(r['status']!='succeeded' for r in results))
         elif args.command=='worker':
-            log.info('Scheduler started; poll=%ds. Ctrl+C stops it.',cfg.poll_seconds)
+            base_cfg=settings()
+            poll=min(base_cfg.poll_seconds,10)
+            log.info('Scheduler started; poll=%ds. Ctrl+C stops it.',poll)
+            next_cleanup=0
             while True:
                 try:
+                    cfg=settings_service.effective_config(db,base_cfg)
+                    settings_service.heartbeat(db,'idle')
+                    if time.monotonic() >= next_cleanup:
+                        accounts.cleanup(db)
+                        from app.services.settings_service import cleanup_history
+                        cleanup_history(db)
+                        next_cleanup=time.monotonic()+3600
                     for source_id in collector.due_sources(db,cfg):
+                        # Reload settings for each source before claiming a lease.
+                        cfg=settings_service.effective_config(db,base_cfg)
+                        if not cfg.sources[source_id].enabled:
+                            continue
                         try:
+                            settings_service.heartbeat(db,'collecting',source_id)
                             collector.collect(db,cfg,source_id,scheduled=True)
                         except BusyError:
                             log.info('Source %s already running',source_id)
                         except Exception as exc:
                             log.error('Source %s: %s',source_id,safe_error(exc))
+                        finally:
+                            settings_service.heartbeat(db,'idle')
                 except Exception as exc:
                     log.error('Scheduler failed: %s',safe_error(exc))
-                time.sleep(cfg.poll_seconds)
+                    try: settings_service.heartbeat(db,'error',error=safe_error(exc))
+                    except Exception: pass
+                time.sleep(poll)
         return 0
     except KeyboardInterrupt:
         log.info('Stopped; an interrupted collection can recover after its lease expires')

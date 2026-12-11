@@ -1,6 +1,5 @@
-"""Shared collection: persist eligible business candidates with a match classification."""
+"""Collect every valid public record; classify separately from storage."""
 from collections import Counter
-from contextlib import nullcontext
 from dataclasses import replace
 from datetime import timedelta
 from math import isfinite
@@ -12,10 +11,12 @@ from app.adapters.registry import adapter_for
 from app.errors import BusyError, FetchError, LeaseLost, NotFound, safe_error
 from app.models import (
     SourceState, FetchRun, now,
-    MATCH_CONFIRMED, MATCH_NEEDS_REVIEW, MATCH_REJECTED,
+    MATCH_CONFIRMED, MATCH_NEEDS_REVIEW, MATCH_REJECTED, MATCH_UNCLASSIFIED,
 )
 from app.normalization import prepare, iso, digest
-from app.services.filters import business_rejection_reason, location_rejection_reason
+from app.services.filters import business_rejection_reason, location_rejection_reason, electrical_match
+from app.services import geo_cache
+from types import SimpleNamespace
 from app.services.location import LocationResolver
 from app.services.ingest import persist
 
@@ -44,7 +45,7 @@ def source_for(cfg,source_id):
     return source
 
 
-def claim(db,cfg,source,scheduled=False):
+def claim(db,cfg,source,scheduled=False, respect_interval=False):
     """Lock source only while claiming; never hold database locks during a network call."""
     with db.transaction() as s:
         row=s.scalar(select(SourceState).where(SourceState.id==source.id).with_for_update())
@@ -58,8 +59,13 @@ def claim(db,cfg,source,scheduled=False):
             if stale and stale.status=='running':
                 stale.status,stale.error,stale.finished_at='failed','Worker lease expired; collection interrupted',t
             row.active_run_id=row.lease_until=None
-        if scheduled and row.next_fetch_at>t:
-            return None
+        earliest = row.next_fetch_at
+        if row.last_attempt_at is not None:
+            earliest = max(earliest, row.last_attempt_at+timedelta(seconds=source.interval_seconds))
+        if (scheduled or respect_interval) and earliest>t:
+            if scheduled:
+                return None
+            raise BusyError('Collection is not due; respect source interval and retry backoff')
         run=FetchRun(source_id=source.id,status='running',started_at=t)
         s.add(run)
         s.flush()
@@ -174,7 +180,7 @@ def _with_location(record, match, reason):
         valid_bounds = (all(_distance(x) for x in bounds)
                         and bounds[0] <= bounds[1] <= bounds[2])
         verified = bool(match.get('verified') is True and valid_bounds
-                        and classification != MATCH_NEEDS_REVIEW)
+                        )
         # If the resolver supplied valid representative coordinates or
         # distance bounds, retain them even for a review candidate.
         lat, lon = point.get('latitude'), point.get('longitude')
@@ -217,121 +223,98 @@ def summarize(result, records, duplicates, filtered):
             'warnings': warnings}
 
 
-def pipeline(cfg, source, capture=None, adapter=None):
-    """Return all retained business candidates and the collection summary."""
-    # Feed retrieval and geocoding share one total time budget.
+def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
+    """Persist all valid records even when project-site enrichment is unavailable.
+
+    The feed must be complete/valid before writing. Geocoding is optional,
+    bounded and cached, and missing evidence is explicitly marked.
+    """
     deadline = time.monotonic() + cfg.fetch_budget
-    result = (adapter or adapter_for(source)).collect(cfg, capture=capture)
+    client = adapter or adapter_for(source)
+    result = client.collect(cfg, capture=capture, validators=validators) if validators and adapter is None else client.collect(cfg, capture=capture)
+    if result.not_modified:
+        return {}, {'not_modified': True, 'pages': result.pages, 'warnings': result.warnings,
+                    'new': 0, 'updated': 0, 'unchanged': 0}
     records, duplicates = prepare(result, source)
-    _remaining(deadline)
     at = now()
-    candidates, retained = {}, {}
-    rejections = Counter()
-    samples = {}
-    radius = getattr(cfg, 'radius_km', 0.0)
-    location_checks = 0
-    location_verified = 0
-
-    def reject(record, reason, match=None):
-        # Backward-compatible diagnostic counts: these represent all
-        # non-confirmed records, including saved needs-review candidates.
-        rejections[reason] += 1
-        examples = samples.setdefault(reason, [])
-        if len(examples) < 3:
-            example = {
-                'reference_no': record.get('reference_no'),
-                'title': record['title'],
-                'state': record.get('state'),
-                'location': record.get('location'),
-                'reason': reason,
-            }
-            if match:
-                for key in ('state', 'location', 'distance_km',
-                            'distance_min_km', 'distance_max_km'):
-                    if match.get(key) is not None or key.startswith('distance_'):
-                        example[key] = match.get(key)
-                example['resolver_reason'] = match.get('reason')
-            examples.append(example)
-
-    # Cheap business filters first. No storage or location lookup for
-    # unrelated, closed or otherwise ineligible business candidates.
-    for key, record in records.items():
-        reason = business_rejection_reason(record, cfg, at)
-        if reason:
-            reject(record, reason)
-        else:
-            candidates[key] = record
-
-    log.info('Source %s: %d/%d records passed business filters',
-             source.id, len(candidates), len(records))
-
-    # One resolver/cache per run. A network/service exception aborts the
-    # run rather than downgrading every existing match to needs_review.
-    use_geo = radius > 0 and bool(candidates)
-    context = (LocationResolver(replace(cfg, fetch_budget=_remaining(deadline)))
-               if use_geo else nullcontext(None))
-    with context as resolver:
+    retained, candidates, rejections, samples = {}, {}, Counter(), {}
+    locations, cache_updates = {}, {}
+    checks = verified = 0
+    radius = cfg.radius_km
+    # Electrical relevance is independent of the office's preferred categories.
+    for key, row in records.items():
+        row['electrical_relevant'] = electrical_match(row, SimpleNamespace(categories=()))
+        if business_rejection_reason(row, cfg, at) is None:
+            candidates[key] = row
+    # Prioritize relevant electrical notices; other tenders are still stored.
+    ordered = sorted(records, key=lambda key: (not records[key]['electrical_relevant'], key not in candidates))
+    can_geo = bool(cfg.base_address or cfg.base_latitude is not None)
+    keys = {key: geo_cache.key_for(source, cfg, records[key]) for key in ordered} if can_geo else {}
+    cached = geo_cache.load(db, keys.values())
+    resolver = None
+    geo_failed = False
+    try:
+        for key in ordered:
+            record = records[key]
+            business_reason = business_rejection_reason(record, cfg, now())
+            match = cached.get(keys.get(key))
+            if match is None and can_geo and not geo_failed and checks < cfg.geo_checks_per_run and deadline-time.monotonic() > 5:
+                try:
+                    if resolver is None:
+                        resolver = LocationResolver(replace(cfg, radius_km=0, fetch_budget=max(1, int(deadline-time.monotonic()))))
+                        resolver.__enter__()
+                        resolver.base_coordinates()
+                    checks += 1
+                    match = resolver.resolve(record)
+                    if not isinstance(match, dict) or type(match.get('verified')) is not bool:
+                        raise FetchError('Invalid location resolver response')
+                    cache_updates[keys[key]] = match
+                except Exception as exc:
+                    # Store feed regardless of transient geocoder failures;
+                    # don't cache transport errors as permanent negatives.
+                    log.warning('Location enrichment paused: %s', safe_error(exc))
+                    geo_failed = True
+                    match = None
+            if match is None and can_geo:
+                match = {'verified': False, 'reason': 'location_enrichment_pending'}
+            if match is not None and key in keys:
+                match = dict(match, input_key=keys[key])
+            if match and match.get('verified'):
+                verified += 1
+            reason = business_reason or _geographic_reason(record, cfg, match or {})
+            data = _with_location(record, match, reason)
+            if business_reason and business_reason not in DEFINITE_GEO_REJECTIONS:
+                data['match_status'] = MATCH_UNCLASSIFIED
+                data['content_hash'] = digest({k:v for k,v in data.items() if k not in {'content_hash','raw_payload'}})
+            retained[key] = data
+            if reason:
+                rejections[reason] += 1
+                examples = samples.setdefault(reason, [])
+                if len(examples) < 3:
+                    examples.append({'title': record['title'], 'reference_no': record['reference_no'], 'reason': reason})
+    finally:
         if resolver is not None:
-            resolver.base_coordinates()
-        for key, record in candidates.items():
-            _remaining(deadline)
-            match = None
-            if resolver is not None:
-                match = resolver.resolve(record)
-                if not isinstance(match, dict) or type(match.get('verified')) is not bool:
-                    raise FetchError('Invalid location resolver response')
-                location_checks += 1
-                location_verified += int(match['verified'])
-            reason = _geographic_reason(record, cfg, match)
-            # Retain all business-eligible records, not merely matches.
-            retained[key] = _with_location(record, match, reason)
-
-    # A collection can cross a closing deadline. Check every class before
-    # finalizing the summary, not just confirmed tenders.
-    finished = now()
-    for key, record in list(retained.items()):
-        reason = business_rejection_reason(records[key], cfg, finished)
-        if reason:
-            reject(record, reason)
-            del retained[key]
-        elif record['match_reason']:
-            reject(record, record['match_reason'], record['location_details'])
-    _remaining(deadline)
-
-    confirmed = {key: row for key, row in retained.items()
-                 if row['match_status'] == MATCH_CONFIRMED}
-    counts = Counter(row['match_status'] for row in retained.values())
+            resolver.__exit__(None, None, None)
+    geo_cache.save(db, cache_updates)
+    confirmed = {k:r for k,r in retained.items() if r['match_status'] == MATCH_CONFIRMED}
+    counts = Counter(r['match_status'] for r in retained.values())
     summary = summarize(result, records, duplicates, confirmed)
-    summary.update(
-        business_candidates=len(candidates),
-        location_checks=location_checks,
-        location_verified=location_verified,
-        rejection_reasons=dict(sorted(rejections.items())),
-        rejection_samples=dict(sorted(samples.items())),
+    summary.update(business_candidates=len(candidates), location_checks=checks,
+        location_verified=verified, location_cache_hits=len(cached),
+        rejection_reasons=dict(rejections), rejection_samples=samples,
         selected_location_verified=sum(x['location_verified'] for x in confirmed.values()),
-        radius_km=radius or None,
-        retained_candidates=len(retained),
-        discarded=len(records)-len(retained),
-        classification_counts={
-            MATCH_CONFIRMED: counts[MATCH_CONFIRMED],
-            MATCH_NEEDS_REVIEW: counts[MATCH_NEEDS_REVIEW],
-            MATCH_REJECTED: counts[MATCH_REJECTED],
-        },
-    )
-    if use_geo and not confirmed:
-        summary['warnings'].append(
-            'No confirmed matches. Review retained candidates and rejection_samples; '
-            'zero matches does not prove there are no suitable tenders.'
-        )
-    log.info('Source %s: confirmed=%d needs_review=%d rejected_electrical=%d discarded=%d',
-             source.id, counts[MATCH_CONFIRMED], counts[MATCH_NEEDS_REVIEW],
-             counts[MATCH_REJECTED], summary['discarded'])
+        radius_km=radius or None, retained_candidates=len(retained), discarded=0,
+        classification_counts={key: counts[key] for key in (MATCH_CONFIRMED, MATCH_NEEDS_REVIEW, MATCH_REJECTED, MATCH_UNCLASSIFIED)},
+        not_modified=False, _validators={'url': result.validator_url, 'etag': result.etag, 'last_modified': result.last_modified})
+    if geo_failed:
+        summary['warnings'].append('Location service unavailable; feed saved and unresolved locations will be retried.')
     return retained, summary
 
 
 def probe(cfg, source_id, capture=None, adapter=None):
     source = source_for(cfg, source_id)
     rows, summary = pipeline(cfg, source, capture=capture, adapter=adapter)
+    summary.pop('_validators', None)
     summary['source_id'] = source_id
     # Preserve the meaning of the original sample: confirmed matches only.
     def sample_for(status):
@@ -352,31 +335,51 @@ def fenced(s,source_id,run_id):
 
 def collect(db,cfg,source_id,scheduled=False,adapter=None):
     source=source_for(cfg,source_id)
+    if source.id == 'vendorpanel':
+        source=replace(source,interval_seconds=max(source.interval_seconds,cfg.vendorpanel_min_interval))
     if not source.enabled:
         raise FetchError('Source is disabled in .env')
-    run_id=claim(db,cfg,source,scheduled)
+    run_id=claim(db,cfg,source,scheduled, respect_interval=adapter is None)
     if run_id is None:
         return None
     log.info('Run %d source=%s fetching',run_id,source_id)
     try:
-        records,summary=pipeline(cfg,source,adapter=adapter)
+        validators = None
+        if adapter is None:
+            with db.transaction() as s:
+                state = s.get(SourceState, source_id)
+                # Periodically force a full feed to enrich pending sites and
+                # detect changes even when a provider's validators are stale.
+                if (state.feed_url == adapter_for(source).start_url() and state.last_full_fetch_at
+                        and state.last_full_fetch_at > now()-timedelta(minutes=15)):
+                    validators = {k:v for k,v in {'If-None-Match':state.feed_etag,
+                        'If-Modified-Since':state.feed_last_modified}.items() if v}
+        records,summary=pipeline(cfg,source,adapter=adapter,db=db,validators=validators)
         # Lock only this source while applying all writes and finalizing its run.
         with db.transaction() as s:
             row=fenced(s,source_id,run_id)
             if row.lease_until is None or row.lease_until<=now():
                 raise LeaseLost('Run lease expired before commit')
             at=now()
-            summary.update(persist(s,cfg,source_id,run_id,records,at))
+            meta = summary.pop('_validators', {})
+            if not summary.get('not_modified'):
+                summary.update(persist(s,cfg,source_id,run_id,records,at))
+                row.last_success_run_id=run_id
+                row.last_full_fetch_at=at
+                row.feed_url=meta.get('url')
+                row.feed_etag=(meta.get('etag') or '')[:512] or None
+                row.feed_last_modified=(meta.get('last_modified') or '')[:128] or None
+                row.last_count=summary['selected']
+            else:
+                # A 304 is not an empty feed. Keep latest full-run membership.
+                summary['selected'] = row.last_count
+            row.consecutive_failures=0
             run=s.get(FetchRun,run_id)
             run.status,run.finished_at,run.result='succeeded',now(),summary
             row.last_success_at=at
-            row.last_success_run_id=run_id
-            # Preserve last_count as the confirmed count. All retained rows
-            # are included in the persistence counters.
-            row.last_count=summary['selected']
             row.last_error=None
             row.active_run_id=row.lease_until=None
-            row.next_fetch_at=now()+timedelta(seconds=source.interval_seconds)
+            row.next_fetch_at=max(now(), run.started_at+timedelta(seconds=source.interval_seconds))
         log.info('Run %d committed: new=%d updated=%d unchanged=%d',run_id,summary['new'],summary['updated'],summary['unchanged'])
         return {'id':run_id,'source_id':source_id,'status':'succeeded','result':summary,'error':None}
     except Exception as exc:
@@ -389,7 +392,9 @@ def collect(db,cfg,source_id,scheduled=False,adapter=None):
                 run.status,run.error,run.finished_at='failed',message,now()
                 row.last_error=message
                 row.active_run_id=row.lease_until=None
-                delay=max(cfg.retry_seconds,getattr(exc,'retry_after',None) or 0)
+                row.consecutive_failures += 1
+                delay=max(cfg.retry_seconds * min(2 ** min(row.consecutive_failures-1, 6), 64),
+                          source.interval_seconds, getattr(exc,'retry_after',None) or 0)
                 # Bound values to datetime's representable range; extremely long provider waits require operator review.
                 row.next_fetch_at=now()+timedelta(seconds=min(delay,365*86400))
         except LeaseLost:
