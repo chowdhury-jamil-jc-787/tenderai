@@ -1,6 +1,4 @@
--- TEC Tender API V2 fresh schema reference only. Use python -m app.cli init for upgrades.
-
--- Do not execute this full schema against the existing production database.
+-- Fresh schema reference only. Use python -m app.cli init to migrate existing databases.
 
 CREATE TABLE ti_v1_audit_logs (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
@@ -61,15 +59,17 @@ CREATE TABLE ti_v1_sources (
 CREATE TABLE ti_v1_users (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	email VARCHAR(254) NOT NULL, 
+	email_hash VARCHAR(64) NOT NULL, 
 	name VARCHAR(120) NOT NULL, 
 	password_hash VARCHAR(512) NOT NULL, 
 	`role` VARCHAR(32) NOT NULL, 
 	active BOOL NOT NULL, 
 	created_at DATETIME NOT NULL, 
 	updated_at DATETIME NOT NULL, 
-	PRIMARY KEY (id), 
-	UNIQUE (email)
+	PRIMARY KEY (id)
 );
+
+CREATE UNIQUE INDEX uq_v2_user_email_hash ON ti_v1_users (email_hash);
 
 CREATE TABLE ti_v1_worker_state (
 	id VARCHAR(32) NOT NULL, 

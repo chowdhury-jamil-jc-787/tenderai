@@ -325,6 +325,39 @@ def list_rejected_tenders(db, cfg, args):
     return list_tenders(db, cfg, args, match_status=MATCH_REJECTED)
 
 
+def detail_availability(item):
+    """Explain what is known and what requires an authorised detail source."""
+    supplement = item.get('supplement') or {}
+    site = item.get('location_details') or {}
+    fields = {}
+    for key in ('title', 'reference_no', 'description', 'organisation', 'closing_at',
+                'tender_url', 'specification_document_count'):
+        value = item.get(key)
+        fields[key] = {'available': value is not None and value != '',
+                       'origin': 'structured_feed' if value is not None and value != '' else 'unavailable'}
+    has_site = bool(item.get('location'))
+    fields['location'] = {'available': has_site, 'origin': (
+        'authorised_manual' if site.get('manual') else 'location_resolution' if site.get('sites')
+        else 'structured_feed') if has_site else 'unavailable',
+        'verified': bool(item.get('location_verified'))}
+    for key in ('project_scope', 'contact', 'submission_requirements', 'notes'):
+        value = supplement.get(key)
+        # The description may be a useful scope summary, but it is not proof
+        # that a complete specification has been retrieved.
+        fields[key] = {'available': bool(value), 'origin': 'authorised_manual' if value else 'unavailable'}
+    missing = item.get('specification_documents_missing')
+    declared = item.get('specification_document_count')
+    available = item.get('specification_documents_available', 0)
+    state = 'unknown' if declared is None else 'missing' if missing and not available else 'partial' if missing else 'declared_links_available'
+    return {'fields': fields,
+            'additional_fields_missing': [k for k, v in fields.items() if not v['available']],
+            'documents': {'declared_count': declared, 'available_links': available,
+                          'missing_count': missing, 'status': state,
+                          'files_downloaded': False},
+            'original_tender_url': item.get('tender_url'),
+            'provider_detail_access': 'structured_feed_only'}
+
+
 def tender_detail(db, tender_id, raw=False):
     # Direct detail access retains access to historical records by ID.
     with db.transaction() as s:
@@ -351,6 +384,7 @@ def tender_detail(db, tender_id, raw=False):
         else:
             result['supplement'] = None
             result['supplement_updated_at'] = None
+        result['detail_availability'] = detail_availability(result)
         return result
 
 

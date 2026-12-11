@@ -41,7 +41,7 @@ Send `Authorization: Bearer <access_token>` with every protected API call. `POST
 
 ## Details and documents
 
-`GET /api/tenders/{id}` returns full plain-text feed description, dates, issuer, reference, source link, categories, location evidence and available document metadata. `specification_document_count` is the provider-declared count; `specification_documents_available` counts known distinct links; `specification_documents_missing` is a count gap, not an assertion that the files can be downloaded. `missing_fields` identifies gaps in the original feed. `detail_status=feed_only` or `supplemented`. No server-side fetching of arbitrary document URLs is implemented.
+`GET /api/tenders/{id}` returns full plain-text feed description, dates, issuer, reference, source link, categories, location evidence and available document metadata. `specification_document_count` is the provider-declared count; `specification_documents_available` counts known distinct links; `specification_documents_missing` is a count gap, not an assertion that the files can be downloaded. `missing_fields` identifies gaps in the original feed. `detail_status=feed_only` or `supplemented`. No server-side fetching of arbitrary document URLs is implemented. The new `detail_availability` object identifies each field as available/unavailable, its origin, location verification, document link coverage, and whether document files have been downloaded (always false for this feed-only integration). This prevents treating missing supplier-only information as complete data.
 
 Authorized estimators/admins may add additional scope/contact/submission notes and authorized HTTPS document links with `PATCH /api/tenders/{id}/details`. Example:
 ```json

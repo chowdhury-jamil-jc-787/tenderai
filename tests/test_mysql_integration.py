@@ -6,6 +6,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy import inspect, select
 from app.db import Database, Base
 from app.models import Tender
+from app.models_v2 import User
 from app.services import collector, accounts, queries
 from test_v2 import raw, Feed
 
@@ -19,7 +20,23 @@ def test_mysql_additive_upgrade_and_auth(cfg):
     cfg=replace(cfg,database_url=url)
     db=Database(cfg)
     try:
+        # The production failure was a legacy index-byte limit. Reproduce the
+        # stricter format for the users table instead of testing only DYNAMIC.
+        opts = User.__table__.dialect_options['mysql']
+        previous = {key: opts.get(key) for key in ('row_format', 'charset')}
+        try:
+            opts['row_format'] = 'COMPACT'
+            opts['charset'] = 'utf8mb4'
+            with db.engine.begin() as connection:
+                User.__table__.create(connection, checkfirst=True)
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    opts.pop(key, None)
+                else:
+                    opts[key] = value
         db.initialize(); collector.sync_sources(db,cfg)
+        assert db.schema_status()['schema'] == 'ready'
         assert collector.collect(db,cfg,'vendorpanel',adapter=Feed([raw(specification_document_count=2)]))['status']=='succeeded'
         saved=queries.list_tenders(db,cfg,{})['results'][0]['id']
         with db.engine.begin() as connection:

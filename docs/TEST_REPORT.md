@@ -1,11 +1,15 @@
-# V2 verification report
+# Complete V2 package verification
 
-## Executed locally in the artifact environment
+## Executed for this package
 
-- `python -m pytest -q`: 39 passed; 3 skipped (two Flask-dependent test modules and one isolated MySQL integration test). Tests include prior core/config/HTTP tests, dynamic filters, all-record retention, document count, history, cache, geocoder failure, 304 handling, schedule permission, heartbeat, Argon2 password hashing, session rotation/replay, revocation, password reset, rate limiting, OpenAPI references.
-- Replay of the actual saved VendorPanel XML from the supplied archive using SQLite (no provider network or geocoding): 382 rows parsed, 382 unique rows persisted, 43 electrical matches, declared document count extracted for all 382, 358 positive counts, unchanged replay 382 / new 0. Original XML excluded from deliverable.
-- Python compilation; MySQL DDL compilation for every registered model and index (existing test); workflow YAML parse, `master` push trigger, Bash syntax checks, embedded deployment Python syntax. Existing bootstrap and embedded deployment scripts included.
+- `python -m pytest -q`: **44 passed, 3 skipped**. The skips are two Flask-dependent modules and one disposable MySQL integration test. Includes all original core/config/HTTP tests, account/session/permission service tests, dynamic filters, persistent radius toggle, all-record retention, document metadata and availability, change history, location cache, conditional 304 response, scheduling permission, heartbeat, schema migration and legacy MySQL index budget.
+- Offline replay of the original saved VendorPanel RSS: 382 valid unique records inserted; zero discarded; 43 electrical records; specification counts extracted for all 382 records, 358 positive counts. Second replay: 382 unchanged, zero new or updated. No provider request was made.
+- Compiled Python sources, MySQL DDL and indexes; confirmed 15 model tables and 49 documented REST operations. Validated YAML parsing, master push trigger, all workflow Bash blocks, embedded remote Python, and standalone shell syntax. Regenerated SQL and OpenAPI documentation from final code.
 
-## Not verified locally
+## Not verified in this environment
 
-Flask, Flask Swagger UI, Waitress and PyMySQL could not be installed in the artifact environment (package index unavailable). The service-level tests used installed SQLAlchemy, SQLite, Argon2 and mocked HTTP responses. Real Flask HTTP routing and MySQL runtime integration tests are provided and required in GitHub CI, which installs dependencies and launches a disposable MySQL 8.4 service. Do not interpret 39 passing tests as a successful live deployment. No actual production credentials, server services or database were accessed. Actual provider rate approval, live geocoding, SMTP delivery, HTTPS routes and first scheduled production collection must be verified by the operator.
+Flask, Flask Swagger UI, Waitress and PyMySQL are not installed here. The full HTTP tests and MySQL runtime integration test are included in the GitHub Actions workflow and must pass there before deployment. The service-level tests used SQLite and mocked HTTP. No production database, VPS, GitHub repository or live provider was accessed. Provider approval, authenticated supplier document access, SMTP delivery and live operation remain operator verification items.
+
+## Security and operational boundaries
+
+No live `.env`, SSH keys, source snapshot or database is included. The existing hourly VendorPanel request floor is retained until permitted one-minute access is confirmed; the worker checks due schedules at most every 10 seconds while idle. Private document retrieval is not implemented without a supported provider integration. File rollback does not reverse database DDL; back up MySQL before deployment.

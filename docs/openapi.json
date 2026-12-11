@@ -7915,6 +7915,64 @@
             "type": "string",
             "format": "date-time",
             "nullable": true
+          },
+          "detail_availability": {
+            "type": "object",
+            "properties": {
+              "fields": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "available": {
+                      "type": "boolean"
+                    },
+                    "origin": {
+                      "type": "string"
+                    },
+                    "verified": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              },
+              "additional_fields_missing": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "documents": {
+                "type": "object",
+                "properties": {
+                  "declared_count": {
+                    "type": "integer",
+                    "nullable": true
+                  },
+                  "available_links": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "missing_count": {
+                    "type": "integer",
+                    "nullable": true
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "files_downloaded": {
+                    "type": "boolean"
+                  }
+                }
+              },
+              "original_tender_url": {
+                "type": "string",
+                "nullable": true
+              },
+              "provider_detail_access": {
+                "type": "string"
+              }
+            }
           }
         },
         "required": [

@@ -10,7 +10,7 @@ from argon2.exceptions import VerificationError, InvalidHashError
 from sqlalchemy import select, update, delete, func
 from sqlalchemy.exc import IntegrityError
 from app.models import now
-from app.models_v2 import User, UserSession, RefreshGrant, PasswordReset, RateBucket, AuditLog
+from app.models_v2 import User, UserSession, RefreshGrant, PasswordReset, RateBucket, AuditLog, email_identity
 from app.normalization import iso
 
 ROLES = {
@@ -41,7 +41,7 @@ def email_value(value):
     if not isinstance(value, str) or len(value) > 254:
         raise ValueError('Invalid email address')
     value = value.strip().casefold()
-    if not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', value):
+    if len(value) > 254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', value):
         raise ValueError('Invalid email address')
     return value
 
@@ -98,9 +98,10 @@ def new_user(s, email, name, password, role, actor=None):
         raise ValueError('Name must contain 1 to 120 characters')
     if not isinstance(role, str) or role not in ROLES:
         raise ValueError('Invalid role')
-    if s.scalar(select(User.id).where(User.email == email)) is not None:
+    identity = email_identity(email)
+    if s.scalar(select(User.id).where(User.email_hash == identity)) is not None:
         raise AccountError('Email already registered', 409)
-    user = User(email=email, name=name.strip(), password_hash=PH.hash(password_value(password)), role=role, active=True)
+    user = User(email=email, email_hash=identity, name=name.strip(), password_hash=PH.hash(password_value(password)), role=role, active=True)
     s.add(user)
     try:
         s.flush()
@@ -129,7 +130,7 @@ def login(db, email, password):
     rate_limit(db, 'login-global', 'all', 120, 60)
     rate_limit(db, 'login-email', email, 8, 300)
     with db.transaction() as s:
-        user = s.scalar(select(User).where(User.email == email).with_for_update())
+        user = s.scalar(select(User).where(User.email_hash == email_identity(email)).with_for_update())
         valid = verify(user.password_hash if user else DUMMY_HASH, password)
         if not (user and user.active and valid):
             raise AccountError('Invalid email or password', 401)

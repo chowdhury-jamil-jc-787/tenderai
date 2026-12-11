@@ -70,14 +70,24 @@ def set_filters(s, data, cfg):
     for key in ('electrical_only', 'include_unknown'):
         if key in data:
             values[key] = boolean(data[key], key)
+    # Remember the last nonzero radius so toggling the filter does not
+    # silently reset an administrator's chosen distance to 25 km.
     if 'radius_km' in data:
-        values['radius_km'] = bounded_float(data['radius_km'], 'radius_km', 0, 20000)
+        distance = bounded_float(data['radius_km'], 'radius_km', 0, 20000)
+        if distance > 0:
+            values['last_enabled_radius_km'] = distance
+        elif values.get('radius_km', cfg.radius_km) > 0:
+            values['last_enabled_radius_km'] = values.get('radius_km', cfg.radius_km)
+        values['radius_km'] = distance
     if 'radius_enabled' in data:
         enabled = boolean(data['radius_enabled'], 'radius_enabled')
         if not enabled:
+            previous = values.get('radius_km', cfg.radius_km)
+            if previous > 0:
+                values['last_enabled_radius_km'] = previous
             values['radius_km'] = 0
         elif values.get('radius_km', cfg.radius_km) <= 0:
-            values['radius_km'] = 25
+            values['radius_km'] = values.get('last_enabled_radius_km', 25)
     if values.get('radius_km', cfg.radius_km) > 0 and not (cfg.base_address or cfg.base_latitude is not None):
         raise ValueError('Configure base coordinates or address in ENV_FILE first')
     for key, permitted in [('states', STATES), ('statuses', STATUSES)]:
@@ -113,7 +123,7 @@ def set_source(s, cfg, source_id, data):
     state = s.scalar(select(SourceState).where(SourceState.id == source_id).with_for_update())
     # Never shorten an active lease or provider Retry-After/backoff.
     if state and state.active_run_id is None and not state.last_error:
-        interval = item.get('interval_seconds', source.interval_seconds)
+        interval = max(minimum_interval(cfg, source), item.get('interval_seconds', source.interval_seconds))
         state.next_fetch_at = max(now(), state.last_attempt_at + timedelta(seconds=interval)) if state.last_attempt_at else now()
     return item
 

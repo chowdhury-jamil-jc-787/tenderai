@@ -21,6 +21,7 @@ def parser():
     sub=p.add_subparsers(dest='command',required=True)
     for name in ['init','sync-sources','sources','fetch-all','worker','serve','stats']:
         sub.add_parser(name)
+    sub.add_parser('schema-status',help='Read-only database table, column and index check')
     probe=sub.add_parser('probe',help='Test public feed without connecting to MySQL')
     probe.add_argument('source_id')
     probe.add_argument('--save',action='store_true',help='Save raw public feed pages to probe-output/')
@@ -60,17 +61,21 @@ def main():
             print_json(collector.probe(cfg,args.source_id,capture=capture if args.save else None))
             return 0
         db=Database(cfg)
-        if args.command not in ('init', 'sync-sources'):
+        if args.command not in ('init', 'sync-sources', 'schema-status'):
             cfg=settings_service.effective_config(db,cfg)
         if args.command=='init':
             db.initialize()
             print(f'Database ready; {collector.sync_sources(db,cfg)} sources registered.',flush=True)
+        elif args.command=='schema-status':
+            result=db.schema_status()
+            print_json(result)
+            return int(result['schema']!='ready')
         elif args.command=='sync-sources':
             print(f'Synced {collector.sync_sources(db,cfg)} sources.',flush=True)
         elif args.command in ('create-user','reset-user-password'):
             import getpass
             from sqlalchemy import select
-            from app.models_v2 import User
+            from app.models_v2 import User, email_identity
             password=getpass.getpass('Password (15-128 characters): ')
             if password!=getpass.getpass('Confirm password: '):
                 raise ValueError('Passwords do not match')
@@ -79,7 +84,7 @@ def main():
                 if args.command=='create-user':
                     result=accounts.new_user(s,args.email,args.name,password,args.role)
                 else:
-                    user=s.scalar(select(User).where(User.email==accounts.email_value(args.email)).with_for_update())
+                    user=s.scalar(select(User).where(User.email_hash==email_identity(accounts.email_value(args.email))).with_for_update())
                     if user is None: raise ValueError('User not found')
                     user.password_hash=accounts.PH.hash(password)
                     accounts.revoke_all(s,user.id)

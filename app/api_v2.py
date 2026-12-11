@@ -9,7 +9,7 @@ from sqlalchemy import select, func, delete, or_
 from app.api import bp, auth, context, response
 from app.errors import NotFound, BusyError
 from app.models import Tender, SourceState, now, MATCH_UNCLASSIFIED
-from app.models_v2 import User, UserSession, AuditLog, TenderRevision, Favourite, AppSetting, TenderSupplement
+from app.models_v2 import User, UserSession, AuditLog, TenderRevision, Favourite, AppSetting, TenderSupplement, email_identity
 from app.services import accounts as a, queries as q, settings_service as settings
 from app.services.location import haversine_km
 from app.services.ingest import record_revision, snapshot
@@ -95,7 +95,7 @@ def forgot_password():
     # Without mail infrastructure, record an internal request; an admin can issue a reset token.
     token = None
     with db.transaction() as s:
-        user = s.scalar(select(User).where(User.email==email).with_for_update())
+        user = s.scalar(select(User).where(User.email_hash==email_identity(email)).with_for_update())
         if user and user.active:
             if smtp and sender:
                 token = a.issue_reset(s,user,None)

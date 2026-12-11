@@ -186,3 +186,31 @@ def test_schema_references_and_paths():
     assert spec['paths']['/api/users']['post']['security']==[{'UserToken':[]}]
     assert 'requestBody' in spec['paths']['/api/auth/login']['post']
     assert len(spec['paths'])>=40
+
+
+def test_radius_toggle_remembers_admin_distance(db,cfg):
+    cfg=replace(cfg,base_latitude=-33.84,base_longitude=151.04,radius_km=25)
+    for changes, expected in [({'radius_km':80},80),({'radius_enabled':False},0),
+                              ({'radius_enabled':True},80)]:
+        effective=ss.effective_config(db,cfg)
+        with db.transaction() as s: ss.set_filters(s,changes,effective)
+        assert ss.effective_config(db,cfg).radius_km==expected
+
+
+def test_detail_availability_no_invented_documents(db,cfg):
+    from app.models_v2 import TenderSupplement
+    collector.collect(db,cfg,'vendorpanel',adapter=Feed([raw(specification_document_count=3)]))
+    id=q.list_tenders(db,cfg,{})['results'][0]['id']
+    detail=q.tender_detail(db,id)['detail_availability']
+    assert detail['documents']=={'declared_count':3,'available_links':0,'missing_count':3,
+                                 'status':'missing','files_downloaded':False}
+    assert 'contact' in detail['additional_fields_missing']
+    assert detail['provider_detail_access']=='structured_feed_only'
+    with db.transaction() as s:
+        user=a.new_user(s,'details@example.com','Details','secure-test-passphrase','estimator')
+        s.add(TenderSupplement(tender_id=id,updated_by=user['id'],data={
+            'contact':'Authorised contact','evidence':'Authorised specification',
+            'documents':[{'url':'https://example.org/spec.pdf','name':'Specification'}]}))
+    detail=q.tender_detail(db,id)['detail_availability']
+    assert detail['documents']['status']=='partial' and detail['documents']['missing_count']==2
+    assert detail['fields']['contact']=={'available':True,'origin':'authorised_manual'}

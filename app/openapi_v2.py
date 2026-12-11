@@ -82,7 +82,11 @@ def extend_spec(spec):
         schemas[name]['properties']['match_status']['description']='Collection-time scope classification, not a permanent eligibility filter.'
     schemas['TenderDetail']['properties'].update(documents=array(ref('Document')),detail_source=string(),detail_status=string(enum=['feed_only','supplemented']),
         specification_documents_available=integer(minimum=0),specification_documents_missing=integer(nullable=True),missing_fields=array(string()),
-        detail_last_synced_at=timestamp(),supplement={'type':'object','nullable':True},supplement_updated_at=timestamp())
+        detail_last_synced_at=timestamp(),supplement={'type':'object','nullable':True},supplement_updated_at=timestamp(),
+        detail_availability=obj({'fields': {'type':'object','additionalProperties':obj({'available':boolean(),'origin':string(),'verified':boolean()})},
+            'additional_fields_missing':array(string()),'documents':obj({'declared_count':integer(nullable=True),
+                'available_links':integer(minimum=0),'missing_count':integer(nullable=True),'status':string(),
+                'files_downloaded':boolean()}),'original_tender_url':string(nullable=True),'provider_detail_access':string()}))
     schemas['CollectionSummary']['properties'].update(not_modified=boolean(),location_cache_hits=integer(),
         retained_candidates=integer(description='All unique valid feed records'),discarded=integer(description='Zero for a valid complete feed'),
         classification_counts=obj({name:integer(minimum=0) for name in MATCH_STATUSES}))

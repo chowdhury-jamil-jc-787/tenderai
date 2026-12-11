@@ -21,7 +21,7 @@ git commit -m "Upgrade TEC Tender API to V2"
 git push origin master
 ```
 
-The existing workflow automatically runs CI on master, uses the existing five VPS secrets, packages committed source, performs additive migrations (`app.cli init`) and restarts the existing services. The workflow now includes a disposable MySQL 8.4 integration test. Do not execute `bootstrap-vps.sh` again on an already-provisioned server; it is included only for fresh server recovery/reference. No new GitHub secret is necessary for this upgrade.
+The existing workflow automatically runs CI on master, uses the existing five VPS secrets, packages committed source, performs additive migrations (`app.cli init`) and restarts the existing services. The workflow includes a disposable MySQL 8.4 integration test and runs `schema-status` after migration, before starting production services. This complete package incorporates the legacy MySQL email-index fix; see SCHEMA_HOTFIX.md. Do not execute `bootstrap-vps.sh` again on an already-provisioned server; it is included only for fresh server recovery/reference. No new GitHub secret is necessary for this upgrade.
 
 ## 3. Create the first administrator (once, after a successful deployment)
 
@@ -42,7 +42,7 @@ Open `https://tenderai.ampecportal.com/docs/`. Execute `POST /api/auth/login`, t
 
 ## 4. Adjust the radius immediately
 
-Use `GET /api/tenders?radius_enabled=false` to remove the distance filter for this request. Add `state=all` and `electrical_only=false` to remove those defaults too, or `scope=all`. To include old data, use `current_only=false&status=all`. Permanent office defaults can be changed using `PATCH /api/settings/filters` as an admin. Example: `{"radius_enabled":false}`. To restore the original preference: `{"radius_enabled":true,"radius_km":25,"states":["NSW"],"electrical_only":true,"country":"Australia","statuses":["open"],"include_unknown":false}`. All valid feed data is stored regardless of these preferences.
+Use `GET /api/tenders?radius_enabled=false` to remove the distance filter for this request. Add `state=all` and `electrical_only=false` to remove those defaults too, or `scope=all`. To include old data, use `current_only=false&status=all`. Permanent office defaults can be changed using `PATCH /api/settings/filters` as an admin. Example: `{"radius_enabled":false}`. To restore the original preference: `{"radius_enabled":true,"radius_km":25,"states":["NSW"],"electrical_only":true,"country":"Australia","statuses":["open"],"include_unknown":false}`. All valid feed data is stored regardless of these preferences. Disabling and re-enabling the default radius remembers the last configured nonzero distance.
 
 ## 5. Enable one-minute provider collection only after approval
 

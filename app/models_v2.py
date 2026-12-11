@@ -1,15 +1,24 @@
 """Additive tables; existing ti_v1 tender IDs and foreign keys remain intact."""
 from datetime import datetime
+from hashlib import sha256
 from sqlalchemy import String, DateTime, Integer, Boolean, JSON, ForeignKey, Index, UniqueConstraint, Text
 from sqlalchemy.orm import Mapped, mapped_column
 from app.db import Base
 from app.models import PK, now
 
 
+def email_identity(email: str) -> str:
+    """Index the complete normalized address, not a truncated prefix."""
+    return sha256(email.strip().casefold().encode("utf-8")).hexdigest()
+
+
 class User(Base):
     __tablename__ = 'ti_v1_users'
     id: Mapped[int] = mapped_column(PK, primary_key=True, autoincrement=True)
-    email: Mapped[str] = mapped_column(String(254), unique=True, nullable=False)
+    email: Mapped[str] = mapped_column(String(254), nullable=False)
+    # 64 characters (at most 256 bytes under utf8mb4) fit old InnoDB limits.
+    email_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    __table_args__ = (Index('uq_v2_user_email_hash', 'email_hash', unique=True),)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
     role: Mapped[str] = mapped_column(String(32), nullable=False)

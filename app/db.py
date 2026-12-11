@@ -3,8 +3,10 @@
 import logging
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, inspect
+from sqlalchemy import create_engine, inspect, select, update, func
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
+from sqlalchemy.exc import DBAPIError
+from app.errors import safe_error
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.schema import CreateColumn
 
@@ -337,6 +339,100 @@ class Database:
                 'or has an unexpected definition'
             )
 
+    @staticmethod
+    def _migrate_user_email_hash(connection, table):
+        """Resume a partially completed upgrade without deleting user accounts.
+
+        On a fresh install the full email is not indexed. On an existing V2
+        install preserve old rows, IDs and foreign keys, and add the new key.
+        """
+        from app.models_v2 import email_identity
+
+        columns = {c['name']: c for c in inspect(connection).get_columns(table.name)}
+        table_sql = connection.dialect.identifier_preparer.format_table(table)
+        if 'email_hash' not in columns:
+            # Add nullable first, so existing accounts survive the migration.
+            connection.exec_driver_sql(
+                f'ALTER TABLE {table_sql} ADD COLUMN email_hash VARCHAR(64) NULL'
+            )
+        while True:
+            rows = connection.execute(
+                select(table.c.id, table.c.email).where(table.c.email_hash.is_(None))
+                .order_by(table.c.id).limit(250)
+            ).all()
+            if not rows:
+                break
+            for uid, email in rows:
+                connection.execute(update(table).where(table.c.id == uid).values(
+                    email_hash=email_identity(email), updated_at=table.c.updated_at))
+
+        # Do not merge accounts if a manually modified database contains
+        # duplicate normalized addresses. An operator must resolve them.
+        duplicate = connection.execute(select(table.c.email_hash).group_by(
+            table.c.email_hash).having(func.count() > 1).limit(1)).first()
+        if duplicate is not None:
+            raise ValueError('Duplicate normalized user emails; resolve duplicates before init')
+
+        index = next(idx for idx in table.indexes if idx.name == 'uq_v2_user_email_hash')
+        existing = {i['name']: i for i in inspect(connection).get_indexes(table.name)}
+        if index.name not in existing:
+            index.create(connection, checkfirst=True)
+        actual = {i['name']: i for i in inspect(connection).get_indexes(table.name)}.get(index.name)
+        if not actual or actual.get('column_names') != ['email_hash'] or not actual.get('unique'):
+            raise ValueError('Unexpected user email hash index; check database schema')
+
+        column = next(c for c in inspect(connection).get_columns(table.name) if c['name'] == 'email_hash')
+        if column.get('nullable') and connection.dialect.name in ('mysql', 'mariadb'):
+            connection.exec_driver_sql(
+                f'ALTER TABLE {table_sql} MODIFY COLUMN email_hash VARCHAR(64) NOT NULL'
+            )
+        elif column.get('nullable') and connection.dialect.name == 'sqlite':
+            # SQLite cannot add NOT NULL to an existing column in place.
+            # Keep legacy test/dev data and enforce the same rule with triggers.
+            connection.exec_driver_sql(f"""CREATE TRIGGER IF NOT EXISTS ti_v2_email_hash_insert
+                BEFORE INSERT ON {table_sql} WHEN NEW.email_hash IS NULL
+                BEGIN SELECT RAISE(ABORT, 'email_hash required'); END""")
+            connection.exec_driver_sql(f"""CREATE TRIGGER IF NOT EXISTS ti_v2_email_hash_update
+                BEFORE UPDATE OF email_hash ON {table_sql} WHEN NEW.email_hash IS NULL
+                BEGIN SELECT RAISE(ABORT, 'email_hash required'); END""")
+        log.info('User identity schema ready')
+
+    def schema_status(self):
+        """Read-only report; safe even after a partial initialization."""
+        from app import models, models_v2  # register all required tables
+
+        with self.engine.connect() as connection:
+            inspector = inspect(connection)
+            missing_tables, missing_columns, missing_indexes = [], {}, {}
+            present = []
+            for table in Base.metadata.sorted_tables:
+                if not inspector.has_table(table.name):
+                    missing_tables.append(table.name)
+                    continue
+                present.append(table.name)
+                actual = {column['name'] for column in inspector.get_columns(table.name)}
+                missing = sorted(set(table.c.keys()) - actual)
+                if missing:
+                    missing_columns[table.name] = missing
+                indexes = {index['name']: index for index in inspector.get_indexes(table.name)}
+                invalid = []
+                for index in table.indexes:
+                    found = indexes.get(index.name)
+                    if not found or found.get('column_names') != list(index.columns.keys()) or bool(found.get('unique')) != bool(index.unique):
+                        invalid.append(index.name)
+                if invalid:
+                    missing_indexes[table.name] = sorted(invalid)
+            ready = not (missing_tables or missing_columns or missing_indexes)
+            return {
+                'schema': 'ready' if ready else 'incomplete',
+                'expected_tables': len(Base.metadata.tables),
+                'present_tables': len(present),
+                'tables': sorted(present),
+                'missing_tables': sorted(missing_tables),
+                'missing_columns': missing_columns,
+                'missing_or_invalid_indexes': missing_indexes,
+            }
+
     # =====================================================
     # DATABASE INITIALIZATION
     # =====================================================
@@ -396,7 +492,17 @@ class Database:
 
             # Create missing tables.
 
-            Base.metadata.create_all(connection)
+            # Create tables individually, in foreign-key dependency order, so
+            # a failed DDL statement identifies the table without exposing SQL
+            # parameters or database credentials.
+            for model_table in Base.metadata.sorted_tables:
+                if not inspect(connection).has_table(model_table.name):
+                    log.info('Creating table %s', model_table.name)
+                    try:
+                        model_table.create(connection, checkfirst=True)
+                    except DBAPIError as exc:
+                        raise ValueError(f'Unable to create {model_table.name}: {safe_error(exc)}') from None
+            self._migrate_user_email_hash(connection, models_v2.User.__table__)
 
             # Preserve existing geographical migration.
 

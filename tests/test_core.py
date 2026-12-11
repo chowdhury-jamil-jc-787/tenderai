@@ -162,4 +162,5 @@ def test_mysql_schema_compiles():
         ddl=str(CreateTable(table).compile(dialect=mysql.dialect()))
         assert 'CREATE TABLE' in ddl
         for index in table.indexes:
-            assert 'CREATE INDEX' in str(CreateIndex(index).compile(dialect=mysql.dialect()))
+            expected = 'CREATE UNIQUE INDEX' if index.unique else 'CREATE INDEX'
+            assert expected in str(CreateIndex(index).compile(dialect=mysql.dialect()))
