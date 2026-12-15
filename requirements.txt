@@ -10,3 +10,4 @@ flask-swagger-ui>=4.11,<6
 waitress>=3.0,<4
 argon2-cffi>=23.1,<26
 Pillow>=10.4,<13
+beautifulsoup4>=4.12,<5

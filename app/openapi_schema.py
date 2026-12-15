@@ -168,10 +168,10 @@ def schemas():
                    'status': string(enum=['succeeded', 'failed', 'busy']),
                    'result': {**collection, 'nullable': True}, 'error': nullable_text},
                   ('source_id', 'status'))
-    source = obj({'id': string(), 'name': string(), 'format': string(enum=['rss', 'json', 'deferred']),
+    source = obj({'id': string(), 'name': string(), 'format': string(enum=['rss', 'json', 'nt_html', 'deferred']),
                   'enabled': boolean(), 'website': string(), 'endpoint': nullable_text,
                   'attribution': nullable_text, 'interval_seconds': integer(minimum=60),
-                  'availability': string(enum=['structured_endpoint_identified', 'deferred_no_verified_api']),
+                  'availability': string(enum=['structured_endpoint_identified', 'public_html_endpoint_configured', 'deferred_no_verified_api']),
                   'last_success_at': timestamp(), 'last_attempt_at': timestamp(),
                   'last_error': nullable_text, 'last_count': integer(minimum=0, description='All retained records in the latest full successful collection.'),
                   'next_fetch_at': timestamp(), 'active_run_id': integer(format='int64', nullable=True),
@@ -268,6 +268,8 @@ def build_spec(script_root=''):
         '/api/sources/{source_id}/test': {'post': endpoint('Probe structured feed without saving', 'Collection', source, admin=True, schema='ProbeResponse', description='Runs the business and location pipeline, returning classification counts, field coverage, rejection reasons and up to five examples of each retained classification. Does not write tenders to MySQL.')},
         '/api/sources/{source_id}/fetch': {'post': endpoint('Fetch and commit one source', 'Collection', source, admin=True, schema='CollectResponse', failure_schema='CollectFailureResponse', description='Synchronous collection of an enabled source. Retains confirmed, needs-review and geographically rejected business candidates; discards records that fail business filters. Persistence counters include all retained classifications. A failed run preserves the previous successful collection. Prefer CLI for long runs.')},
         '/api/fetch/all': {'post': endpoint('Collect all enabled sources', 'Collection', admin=True, schema='BatchResponse', description='Synchronous batch; HTTP 200 means the batch finished, not that all individual sources succeeded. Inspect each result. CLI preferred.')},
+        '/api/nt/tenders': {'get': endpoint('List NT tenders from dedicated table', 'Tenders', page + [param('q', maxLength=200), param('current_only', 'boolean', default=False)], schema='TenderPage', description='NT-only storage. IDs are local to NT; no NSW or CBD filter applies.')},
+        '/api/nt/tenders/{id}': {'get': endpoint('NT tender details', 'Tenders', id_, schema='TenderResponse', description='NT-specific ID, not the shared tender table ID.')},
         '/api/tenders': {'get': endpoint('List confirmed matching tenders', 'Tenders', filters, schema='TenderPage', description=confirmed_description)},
         '/api/tenders/latest': {'get': endpoint('List confirmed tenders, newest IDs first', 'Tenders', filters, schema='TenderPage', description='Alias for /api/tenders. ' + confirmed_description)},
         '/api/tenders/review': {'get': endpoint('List tenders requiring location review', 'Tenders', filters, schema='TenderPage', description=review_description)},
@@ -297,4 +299,35 @@ def build_spec(script_root=''):
 
     from app.openapi_v2 import extend_spec
     return extend_spec(spec)
+
+# Add the unified list to the existing Swagger documentation.
+_build_spec_before_all_tenders = build_spec
+
+def build_spec(script_root=''):
+    spec = _build_spec_before_all_tenders(script_root)
+    schemas = spec['components']['schemas']
+    schemas['CombinedTender'] = {
+        'allOf': [ref('Tender'), obj({
+            'combined_id': integer(format='int64'),
+            'storage': string(enum=['nt', 'shared']),
+        }, ('combined_id', 'storage'))],
+    }
+    page = page_schema('CombinedTender')
+    page['properties'].update(total=integer(minimum=0),
+        source_counts=count_map(), open_source_counts=count_map())
+    schemas['CombinedTenderPage'] = page
+    spec['paths']['/api/tenders/all'] = {'get': endpoint(
+        'List all stored tenders from every website', 'Tenders', [
+            param('limit', 'integer', minimum=1, maximum=500),
+            param('cursor', 'integer', format='int64', minimum=1,
+                  description='Use the next_cursor from this endpoint.'),
+            param('source_id', example='vendorpanel'),
+            param('q', maxLength=200),
+        ], schema='CombinedTenderPage', description=(
+            'Reads the dedicated NT table and the shared tender table without '
+            'collection, geographic or electrical restrictions. Includes all '
+            'statuses. Counts by source are supplied on the first page. '
+            'Each id remains the original table ID; combined_id is globally '
+            'unique across the two tables.'))}
+    return spec
 

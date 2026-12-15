@@ -17,6 +17,7 @@ ELECTRICAL_CATEGORIES = frozenset({
     'elec, lighting, equip & services',
     'electronic components & supplies',
     'electrical',
+    'electrical/mechanical',
     'electrical services',
     'electrical equipment',
     'electrical installation',

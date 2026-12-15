@@ -92,7 +92,7 @@ def tender_dict(row, current, detail=False, *, at=None):
         data.update(documents=row.documents,
                     normalization=row.raw_payload.get('normalization', {}),
                     location_details=row.location_details,
-                    detail_source='structured_feed',
+                    detail_source='public_html' if row.source_id == 'nt_tenders' else 'structured_feed',
                     detail_status='feed_only',
                     specification_documents_available=len(row.documents or []),
                     specification_documents_missing=(max(0, row.specification_document_count-len(row.documents or []))
@@ -113,7 +113,7 @@ def source_dict(source, row):
             'enabled': source.enabled, 'website': source.website,
             'endpoint': source.url or None, 'attribution': source.attribution or None,
             'interval_seconds': source.interval_seconds,
-            'availability': ('structured_endpoint_identified' if source.format != 'deferred'
+            'availability': ('public_html_endpoint_configured' if source.format == 'nt_html' else 'structured_endpoint_identified' if source.format != 'deferred'
                              else 'deferred_no_verified_api'),
             'last_success_at': iso(row.last_success_at) if row else None,
             'last_attempt_at': iso(row.last_attempt_at) if row else None,
@@ -355,7 +355,7 @@ def detail_availability(item):
                           'missing_count': missing, 'status': state,
                           'files_downloaded': False},
             'original_tender_url': item.get('tender_url'),
-            'provider_detail_access': 'structured_feed_only'}
+            'provider_detail_access': 'public_html_listing_and_detail' if item.get('source_id') == 'nt_tenders' else 'structured_feed_only'}
 
 
 def tender_detail(db, tender_id, raw=False):

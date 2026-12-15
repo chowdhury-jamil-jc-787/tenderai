@@ -31,7 +31,7 @@ def raw(cfg):
 def test_catalog(cfg):
     assert len(cfg.sources)==11
     assert [s.id for s in cfg.sources.values() if s.enabled]==['vendorpanel']
-    assert all(s.format=='deferred' for s in cfg.sources.values() if not s.enabled and s.id!='austender')
+    assert all(s.format=='deferred' for s in cfg.sources.values() if not s.enabled and s.id not in {'austender','nt_tenders'})
 
 def test_vendorpanel_mapping(cfg,raw):
     row=normalize(raw,cfg.sources['vendorpanel'])
