@@ -439,7 +439,7 @@ class Database:
 
     def initialize(self):
 
-        from app.models import Tender, SourceState
+        from app.models import Tender, SourceState, tender_model_for_source
         from app import models_v2  # register additive tables
 
         table = Tender.__table__
@@ -572,5 +572,6 @@ class Database:
         with self.transaction() as session:
             for source in session.scalars(select(SourceState)):
                 if source.id != 'manual' and source.last_success_run_id is not None:
-                    source.last_count = session.scalar(select(func.count()).select_from(Tender).where(
-                        Tender.source_id == source.id, Tender.last_seen_run_id == source.last_success_run_id)) or 0
+                    model = tender_model_for_source(source.id)
+                    source.last_count = session.scalar(select(func.count()).select_from(model).where(
+                        model.source_id == source.id, model.last_seen_run_id == source.last_success_run_id)) or 0

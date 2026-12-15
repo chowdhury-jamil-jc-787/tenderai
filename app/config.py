@@ -235,11 +235,18 @@ class Source:
             if obj.format not in {
                 'rss',
                 'json',
+                'nt_html',
                 'deferred'
             }:
                 raise ValueError(
-                    'Only structured RSS/JSON adapters are supported'
+                    'Only configured RSS/JSON and NT public HTML adapters are supported'
                 )
+
+            if obj.format == 'nt_html':
+                if (obj.id != 'nt_tenders' or obj.url != 'https://tendersonline.nt.gov.au/Tender/SearchResults/Current?category=4&size=5&page=1'
+                        or obj.timezone != 'Australia/Darwin' or obj.default_status != 'open'
+                        or any(h != 'tendersonline.nt.gov.au' for h in obj.allowed_hosts)):
+                    raise ValueError('NT HTML adapter requires the fixed category 4 public endpoint')
 
             if (
                 type(obj.enabled) is not bool

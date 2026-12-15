@@ -13,6 +13,7 @@ from sqlalchemy import (
     JSON,
     Double,
     ForeignKey,
+    CheckConstraint,
     Index,
     UniqueConstraint,
     false,
@@ -164,9 +165,7 @@ class FetchRun(Base):
 # TENDER RECORD
 # =========================================================
 
-class Tender(Base):
-
-    __tablename__ = 'ti_v1_tenders'
+class TenderColumns:
 
     # -----------------------------------------------------
     # Internal identity
@@ -418,6 +417,9 @@ class Tender(Base):
         nullable=False
     )
 
+class Tender(TenderColumns, Base):
+    __tablename__ = 'ti_v1_tenders'
+
     # =====================================================
     # DATABASE CONSTRAINTS AND INDEXES
     # =====================================================
@@ -485,3 +487,35 @@ class Tender(Base):
         ),
 
     )
+
+class NTTender(TenderColumns, Base):
+    """Separate NT storage; IDs are local to this source table."""
+    __tablename__ = 'ti_v1_nt_tenders'
+
+    # Existing production sources are MyISAM. Do not add an InnoDB FK to them.
+    source_id: Mapped[str] = mapped_column(String(60), nullable=False)
+    __table_args__ = (
+        CheckConstraint("source_id = 'nt_tenders'", name='ck_nt_source'),
+        UniqueConstraint('source_id', 'identity_key', name='uq_nt_tender_identity'),
+        Index('ix_nt_seen', 'source_id', 'last_seen_run_id'),
+        Index('ix_nt_status_expiry', 'status', 'expires_at'),
+        Index('ix_nt_published', 'published_at'),
+        Index('ix_nt_closing', 'closing_date'),
+        {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4'},
+    )
+
+
+class NTTenderRevision(Base):
+    __tablename__ = 'ti_v1_nt_tender_history'
+    id: Mapped[int] = mapped_column(PK, primary_key=True, autoincrement=True)
+    tender_id: Mapped[int] = mapped_column(ForeignKey('ti_v1_nt_tenders.id'), nullable=False)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    changes: Mapped[dict] = mapped_column(JSON, nullable=False)
+    actor_id: Mapped[int | None] = mapped_column(PK)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now, nullable=False)
+    __table_args__ = (Index('ix_nt_revision_tender_id', 'tender_id', 'id'),
+                      {'mysql_engine': 'InnoDB', 'mysql_charset': 'utf8mb4'})
+
+
+def tender_model_for_source(source_id):
+    return NTTender if source_id == 'nt_tenders' else Tender

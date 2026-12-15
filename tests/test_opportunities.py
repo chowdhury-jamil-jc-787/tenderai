@@ -149,7 +149,7 @@ def test_additive_schema_and_existing_favourite_import(db,cfg):
         conn.exec_driver_sql('ALTER TABLE ti_v1_tender_history DROP COLUMN actor_id')
     assert db.schema_status()['schema']=='incomplete'
     db.initialize(); db.initialize()
-    assert db.schema_status()['schema']=='ready' and db.schema_status()['expected_tables']==16
+    assert db.schema_status()['schema']=='ready' and db.schema_status()['expected_tables']==18
     assert o.details(db,cfg,id)['workflow']=='favourite'
     with db.transaction() as s:
         assert s.get(Favourite,(uid,id)) is not None and s.get(Tender,id).title=='Electrical upgrade'

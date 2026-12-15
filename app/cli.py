@@ -55,7 +55,8 @@ def main():
             def capture(page,body):
                 directory=Path('probe-output')/args.source_id
                 directory.mkdir(parents=True,exist_ok=True)
-                path=directory/f'page-{page:03d}.xml' if cfg.sources[args.source_id].format=='rss' else directory/f'page-{page:03d}.json'
+                ext={'rss':'xml','nt_html':'html'}.get(cfg.sources[args.source_id].format,'json')
+                path=directory/f'page-{page:03d}.{ext}'
                 path.write_bytes(body)
                 print(f'Saved {path}',flush=True)
             print_json(collector.probe(cfg,args.source_id,capture=capture if args.save else None))

@@ -1,7 +1,7 @@
 """Persist all records, record source changes, and preserve manual site evidence."""
 import logging
 from sqlalchemy import select, update
-from app.models import Tender, MATCH_UNCLASSIFIED
+from app.models import NTTender, NTTenderRevision, tender_model_for_source, MATCH_UNCLASSIFIED
 from app.models_v2 import TenderRevision
 from app.normalization import digest, iso
 from app.services.filters import business_rejection_reason, location_rejection_reason
@@ -24,18 +24,20 @@ def record_revision(s, row, before, kind='source_update', actor_id=None):
     after = snapshot(row)
     changed = {key: {'before': before.get(key), 'after': val} for key,val in after.items() if before.get(key) != val}
     if changed:
-        s.add(TenderRevision(tender_id=row.id, kind=kind, changes=changed, actor_id=actor_id))
+        revision_model = NTTenderRevision if isinstance(row, NTTender) else TenderRevision
+        s.add(revision_model(tender_id=row.id, kind=kind, changes=changed, actor_id=actor_id))
 
 
 def persist(s,cfg,source_id,run_id,records,now):
     # Local import avoids module cycle (collector imports persist).
     from app.services.collector import _geographic_reason, _classification
+    model = tender_model_for_source(source_id)
     keys=list(records)
     stats={'new':0,'updated':0,'unchanged':0}
     for offset in range(0,len(keys),cfg.batch_size):
         batch=keys[offset:offset+cfg.batch_size]
-        existing={r.identity_key:r for r in s.scalars(select(Tender).where(
-            Tender.source_id==source_id,Tender.identity_key.in_(batch)).with_for_update())}
+        existing={r.identity_key:r for r in s.scalars(select(model).where(
+            model.source_id==source_id,model.identity_key.in_(batch)).with_for_update())}
         new_rows=[]
         for key in batch:
             data=dict(records[key])
@@ -80,7 +82,7 @@ def persist(s,cfg,source_id,run_id,records,now):
                 prev.last_seen_at=now
                 prev.last_seen_run_id=run_id
             else:
-                row=Tender(**data,source_id=source_id,first_seen_at=now,last_seen_at=now,updated_at=now,last_seen_run_id=run_id)
+                row=model(**data,source_id=source_id,first_seen_at=now,last_seen_at=now,updated_at=now,last_seen_run_id=run_id)
                 s.add(row)
                 new_rows.append(row)
                 stats['new']+=1

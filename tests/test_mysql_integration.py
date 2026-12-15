@@ -62,7 +62,7 @@ def test_mysql_additive_upgrade_and_auth(cfg):
         assert collector.collect(db,cfg,'vendorpanel',adapter=Feed([raw(title='Electrical amendment')]))['status']=='succeeded'
         assert o.details(db,cfg,saved)['title']=='Verified manual project'
         assert o.details(db,cfg,saved)['fetched_values']['title']=='Electrical amendment'
-        assert db.schema_status()['expected_tables']==16
+        assert db.schema_status()['expected_tables']==18
     finally:
         # This URL is guarded above; it is the isolated CI test database only.
         Base.metadata.drop_all(db.engine); db.engine.dispose()

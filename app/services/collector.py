@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from app.adapters.registry import adapter_for
 from app.errors import BusyError, FetchError, LeaseLost, NotFound, safe_error
 from app.models import (
-    SourceState, FetchRun, now,
+    SourceState, FetchRun, now, NTTender, NTTenderRevision,
     MATCH_CONFIRMED, MATCH_NEEDS_REVIEW, MATCH_REJECTED, MATCH_UNCLASSIFIED,
 )
 from app.normalization import prepare, iso, digest
@@ -236,6 +236,21 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
         return {}, {'not_modified': True, 'pages': result.pages, 'warnings': result.warnings,
                     'new': 0, 'updated': 0, 'unchanged': 0}
     records, duplicates = prepare(result, source)
+    if source.id == 'nt_tenders':
+        retained = {}
+        for key, record in records.items():
+            if record['state'] != 'NT' or record['categories'] != ['Electrical/Mechanical']:
+                raise FetchError('NT record outside category 4; refusing partial save')
+            record['electrical_relevant'] = True
+            retained[key] = _with_location(record, None, 'manual_distance_pending')
+        summary = summarize(result, records, duplicates, retained)
+        summary.update(storage_table='ti_v1_nt_tenders', retained_candidates=len(retained),
+            business_candidates=len(retained), location_checks=0, location_verified=0,
+            location_cache_hits=0, radius_km=None, discarded=0, selected_location_verified=0,
+            classification_counts={MATCH_CONFIRMED:0,MATCH_NEEDS_REVIEW:len(retained),MATCH_REJECTED:0,MATCH_UNCLASSIFIED:0},
+            rejection_reasons={}, rejection_samples={}, not_modified=False,
+            _validators={'url':result.validator_url,'etag':result.etag,'last_modified':result.last_modified})
+        return retained, summary
     at = now()
     retained, candidates, rejections, samples = {}, {}, Counter(), {}
     locations, cache_updates = {}, {}
@@ -248,7 +263,8 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
             candidates[key] = row
     # Prioritize relevant electrical notices; other tenders are still stored.
     ordered = sorted(records, key=lambda key: (not records[key]['electrical_relevant'], key not in candidates))
-    can_geo = bool(cfg.base_address or cfg.base_latitude is not None)
+    # NT distance is deliberately manual; do not call the office geocoder.
+    can_geo = source.format != 'nt_html' and bool(cfg.base_address or cfg.base_latitude is not None)
     keys = {key: geo_cache.key_for(source, cfg, records[key]) for key in ordered} if can_geo else {}
     cached = geo_cache.load(db, keys.values())
     resolver = None
@@ -339,6 +355,11 @@ def collect(db,cfg,source_id,scheduled=False,adapter=None):
         source=replace(source,interval_seconds=max(source.interval_seconds,cfg.vendorpanel_min_interval))
     if not source.enabled:
         raise FetchError('Source is disabled in .env')
+    if source_id == 'nt_tenders':
+        from sqlalchemy import inspect
+        inspector = inspect(db.engine)
+        if not all(inspector.has_table(m.__tablename__) for m in (NTTender, NTTenderRevision)):
+            raise FetchError('NT storage not initialized; run python create_nt_tables.py')
     run_id=claim(db,cfg,source,scheduled, respect_interval=adapter is None)
     if run_id is None:
         return None

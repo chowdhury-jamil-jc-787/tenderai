@@ -421,3 +421,36 @@ def job(id):
             db, id
         )
     )
+
+# Dedicated NT storage endpoints. Never resolve NT IDs via the legacy tender API.
+@bp.get('/nt/tenders')
+@auth()
+def nt_tenders():
+    from app.services.nt_queries import list_nt_tenders
+    db, cfg = context()
+    return response(**list_nt_tenders(db, cfg, request.args))
+
+
+@bp.get('/nt/tenders/<int:id>')
+@auth()
+def nt_tender(id):
+    from app.services.nt_queries import nt_tender_detail
+    db, _ = context()
+    return response(result=nt_tender_detail(db, id))
+
+# TenderMate unified read-only list (NT + shared tender sources).
+@bp.get('/tenders/all')
+@auth()
+def all_stored_tenders():
+    from app.services.all_tender_queries import list_all_tenders
+    db, cfg = context()
+    return response(**list_all_tenders(db, cfg, request.args))
+
+# Mobile-only read pagination. POST carries local favorite keys without long URLs.
+@bp.post('/tenders/all')
+@auth()
+def mobile_all_tender_page():
+    from app.services.paged_tender_queries import mobile_page
+    db, cfg = context()
+    return response(**mobile_page(db, cfg, request.get_json()))
+
