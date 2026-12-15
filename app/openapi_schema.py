@@ -331,3 +331,44 @@ def build_spec(script_root=''):
             'unique across the two tables.'))}
     return spec
 
+# Mobile pagination uses a JSON body and a string keyset cursor.
+_build_spec_before_mobile_pagination = build_spec
+
+def build_spec(script_root=''):
+    spec = _build_spec_before_mobile_pagination(script_root)
+    schemas = spec['components']['schemas']
+    if 'CombinedTender' not in schemas:
+        raise RuntimeError('Install the unified GET API documentation first.')
+    keys = array(string(maxLength=600))
+    keys['maxItems'] = 5000
+    schemas['MobileTenderPageRequest'] = obj({
+        'limit': integer(minimum=1, maximum=50, default=50),
+        'tab': string(enum=['opening', 'favorite', 'closing_soon', 'all'], default='opening'),
+        'source_id': string(maxLength=60, default='all'),
+        'q': string(maxLength=200, default=''),
+        'cursor': string(description='Opaque next_cursor from the preceding mobile page.'),
+        'favorite_keys': keys,
+        'fit_keys': keys,
+        'summary_only': boolean(default=False),
+    })
+    page = page_schema('CombinedTender')
+    page['properties']['next_cursor'] = string(nullable=True)
+    page['properties']['total'] = integer(minimum=0, description='Returned on first page only.')
+    schemas['MobileTenderPage'] = page
+    schemas['MobileTenderSummary'] = envelope(
+        tab_counts=obj({k: integer(minimum=0) for k in ('opening', 'favorite', 'closing_soon')},
+                       ('opening', 'favorite', 'closing_soon')),
+        source_counts=count_map())
+    schemas['MobileTenderResponse'] = {'oneOf': [ref('MobileTenderPage'), ref('MobileTenderSummary')]}
+    operation = endpoint('List mobile tenders with server-side pagination', 'Tenders',
+                         schema='MobileTenderResponse',
+                         description='Read-only POST. Returns up to 50 tenders or tab counts when summary_only is true. Keep filters unchanged when requesting the next cursor.')
+    path = spec['paths']['/api/tenders/all']
+    operation['security'] = path['get']['security']
+    operation['requestBody'] = {'required': True, 'content': {'application/json': {
+        'schema': ref('MobileTenderPageRequest'),
+        'example': {'limit': 50, 'tab': 'opening', 'source_id': 'all'},
+    }}}
+    path['post'] = operation
+    return spec
+
