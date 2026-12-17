@@ -1,5 +1,6 @@
 """Read-only, tab-aware keyset pagination for the mobile app."""
-from datetime import datetime, timedelta
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 from sqlalchemy import String, and_, case, cast, false, func, or_, select
 from sqlalchemy.orm import defer
 from app.models import NTTender, Tender, SourceState, now
@@ -43,6 +44,136 @@ def _matches(model, nt, keys):
     return or_(*clauses) if clauses else false()
 
 
+def _published_filter(model, cfg, args, at):
+
+    published_date = args.get('published_date')
+    published_from = args.get('published_from')
+    published_to = args.get('published_to')
+
+    if published_date is not None:
+
+        if published_from is not None or published_to is not None:
+            raise ValueError(
+                'Use published_date or published_from/published_to'
+            )
+
+        if published_date == 'today':
+            published_date = (
+                at.replace(tzinfo=timezone.utc)
+                .astimezone(ZoneInfo('Asia/Dhaka'))
+                .date()
+                .isoformat()
+            )
+
+        try:
+            date.fromisoformat(published_date)
+        except (ValueError, TypeError):
+            raise ValueError(
+                'published_date must be today or YYYY-MM-DD'
+            ) from None
+
+        published_from = published_date
+        published_to = published_date
+
+    if published_from is None and published_to is None:
+        return None
+
+    def parse_value(value, field):
+
+        if value is None:
+            return None
+
+        if not isinstance(value, str):
+            raise ValueError(f'Invalid {field}')
+
+        try:
+            if len(value) == 10:
+                return date.fromisoformat(value)
+
+            dt = datetime.fromisoformat(
+                value.replace('Z', '+00:00')
+            )
+
+            if dt.tzinfo is None:
+                raise ValueError()
+
+            return dt.astimezone(
+                timezone.utc
+            ).replace(tzinfo=None)
+
+        except (ValueError, OverflowError):
+            raise ValueError(
+                f'{field} must be YYYY-MM-DD '
+                'or ISO timestamp with timezone'
+            ) from None
+
+    start_value = parse_value(
+        published_from, 'published_from'
+    )
+
+    end_value = parse_value(
+        published_to, 'published_to'
+    )
+
+    def boundary(value, zone, is_end=False):
+
+        if value is None or isinstance(value, datetime):
+            return value
+
+        if is_end:
+            value += timedelta(days=1)
+
+        return datetime.combine(
+            value,
+            time.min,
+            ZoneInfo(zone)
+        ).astimezone(
+            timezone.utc
+        ).replace(tzinfo=None)
+
+    def conditions(source_condition, zone):
+
+        start = boundary(start_value, zone)
+        end = boundary(end_value, zone, is_end=True)
+
+        if start is not None and end is not None and start >= end:
+            raise ValueError('Invalid published date range')
+
+        predicates = [
+            source_condition,
+            model.published_at.is_not(None)
+        ]
+
+        if start is not None:
+            predicates.append(model.published_at >= start)
+
+        if end is not None:
+            predicates.append(model.published_at < end)
+
+        return and_(*predicates)
+
+    clauses = []
+
+    for source_id, spec in cfg.sources.items():
+
+        clauses.append(
+            conditions(
+                model.source_id == source_id,
+                spec.timezone
+            )
+        )
+
+    # Include historical sources no longer in configuration.
+    clauses.append(
+        conditions(
+            model.source_id.not_in(list(cfg.sources)),
+            'UTC'
+        )
+    )
+
+    return or_(*clauses)
+
+
 def mobile_page(db, cfg, args):
     if not isinstance(args, dict):
         raise ValueError('JSON object required')
@@ -77,11 +208,29 @@ def mobile_page(db, cfg, args):
     candidates = []
     total = 0
     counts = {'opening': 0, 'favorite': 0, 'closing_soon': 0}
-    source_counts = {}
+    source_counts = {
+        source_id: 0
+        for source_id in cfg.sources
+    }
     with db.transaction() as s:
         for model, tag in ((NTTender, 0), (Tender, 1)):
-            base = model.source_id == 'nt_tenders' if tag == 0 else model.source_id != 'nt_tenders'
-            selected = [base]
+            base = (
+                model.source_id == 'nt_tenders'
+                if tag == 0
+                else model.source_id != 'nt_tenders'
+            )
+            
+            base_conditions = [base]
+
+            published_filter = _published_filter(
+                model, cfg, args, at
+            )
+
+            if published_filter is not None:
+                base_conditions.append(published_filter)
+
+            selected = list(base_conditions)
+
             if source != 'all':
                 selected.append(model.source_id == source)
             expiry = func.coalesce(model.expires_at, model.closing_at)
@@ -89,12 +238,26 @@ def mobile_page(db, cfg, args):
             closing = and_(opened, model.closing_at > at, model.closing_at <= soon)
             favorite = _matches(model, tag == 0, keys)
             if summary_only:
-                for name, count in s.execute(select(model.source_id, func.count()).where(base).group_by(model.source_id)):
+
+                source_query = (
+                    select(model.source_id, func.count())
+                    .where(*base_conditions)
+                    .group_by(model.source_id)
+                )
+
+                for name, count in s.execute(source_query):
                     source_counts[name] = int(count)
-                result = s.execute(select(*(func.sum(case((pred, 1), else_=0))
-                    for pred in (opened, favorite, closing))).where(*selected)).one()
+
+                result = s.execute(
+                    select(*(
+                        func.sum(case((pred, 1), else_=0))
+                        for pred in (opened, favorite, closing)
+                    )).where(*selected)
+                ).one()
+
                 for name, value in zip(counts, result):
                     counts[name] += int(value or 0)
+
                 continue
             if tab != 'all':
                 selected.append({'opening': opened, 'favorite': favorite, 'closing_soon': closing}[tab])
