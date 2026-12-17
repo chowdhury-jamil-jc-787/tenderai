@@ -350,6 +350,15 @@ def build_spec(script_root=''):
         'favorite_keys': keys,
         'fit_keys': keys,
         'summary_only': boolean(default=False),
+        'published_date': string(
+            description='today or YYYY-MM-DD'
+        ),
+        'published_from': string(
+            description='Start date or ISO timestamp'
+        ),
+        'published_to': string(
+            description='End date or ISO timestamp'
+        ),
     })
     page = page_schema('CombinedTender')
     page['properties']['next_cursor'] = string(nullable=True)
