@@ -4,6 +4,7 @@ from importlib import import_module
 import json
 import logging
 from pathlib import Path
+import sys
 import time
 from app.config import settings
 from app.db import Database
@@ -14,6 +15,50 @@ log=logging.getLogger(__name__)
 
 # Keep unrelated sources usable even when a browser dependency is missing.
 BROWSER_SOURCES = frozenset(('austender', 'vic_tenders'))
+OWNER_KEY = 'browser_collection_owner'
+OWNERS = ('main', 'windows', 'paused')
+
+
+def browser_owner(db):
+    """An existing installation keeps its current scheduler until explicitly changed."""
+    from app.models_v2 import AppSetting
+    with db.transaction() as session:
+        row = session.get(AppSetting, OWNER_KEY)
+        if row is None:
+            return 'main'
+        if not isinstance(row.value, dict) or row.value.get('owner') not in OWNERS:
+            raise ValueError('Invalid browser owner. Set it with the browser-owner command.')
+        return row.value['owner']
+
+
+def set_browser_owner(db, owner):
+    """Move only the two scheduled browser sources. Do not reset provider wait times."""
+    from app.models import SourceState, now
+    from app.models_v2 import AppSetting
+    from sqlalchemy import select
+    if owner not in OWNERS:
+        raise ValueError('Invalid browser owner')
+    with db.transaction() as session:
+        # Serialize the first creation of the setting as well as later changes.
+        settings_service.setting_row(session, 'collection')
+        row = session.get(AppSetting, OWNER_KEY)
+        if row is not None and row.value == {'owner': owner}:
+            return
+        states = session.scalars(select(SourceState).where(
+            SourceState.id.in_(BROWSER_SOURCES)).order_by(SourceState.id).with_for_update()).all()
+        if any(s.active_run_id and s.lease_until and s.lease_until > now() for s in states):
+            raise ValueError('A browser collection is in progress. Let it finish before switching.')
+        if row is None:
+            row = AppSetting(key=OWNER_KEY)
+            session.add(row)
+        row.value = {'owner': owner}
+        accounts.audit(session, None, 'source.browser_owner_changed', owner=owner)
+
+
+def scheduled_here(db, source_id, browser_only):
+    if source_id not in BROWSER_SOURCES:
+        return not browser_only
+    return browser_owner(db) == ('windows' if browser_only else 'main')
 
 
 def browser_adapter():
@@ -72,7 +117,11 @@ def parser():
     sub=p.add_subparsers(dest='command',required=True)
     for name in ['init','sync-sources','sources','fetch-all','serve','stats']:
         sub.add_parser(name)
-    worker = sub.add_parser('worker', help='Schedule all enabled sources with automatic browser selection')
+    route = sub.add_parser('browser-owner', help='Show or assign scheduled AusTender and Victoria collection')
+    route.add_argument('owner', nargs='?', choices=OWNERS)
+    worker = sub.add_parser('worker', help='Schedule enabled sources assigned to this worker')
+    worker.add_argument('--browser-only', action='store_true',
+                        help='Windows only. Collect AusTender and Victoria without running VPS maintenance.')
     worker.add_argument('--brave', action='store_true', help='Compatibility flag. Browser selection is automatic.')
     worker.add_argument('--check', action='store_true', help='Check browser configuration and schedule without starting a worker')
     retention = sub.add_parser('retention', help='Preview expired non-favourites')
@@ -128,7 +177,17 @@ def main():
         db=Database(cfg)
         if args.command not in ('init', 'sync-sources', 'schema-status'):
             cfg=settings_service.effective_config(db,cfg)
-        if args.command=='init':
+        if args.command=='browser-owner':
+            if args.owner:
+                if args.owner == 'windows':
+                    if sys.platform != 'win32':
+                        raise ValueError('Assign Windows collection from the Windows PC.')
+                    import live_tenders
+                    browser_adapter()
+                    live_tenders.check_browser()
+                set_browser_owner(db, args.owner)
+            print_json({'browser_owner': browser_owner(db), 'sources': sorted(BROWSER_SOURCES)})
+        elif args.command=='init':
             db.initialize()
             collector.sync_sources(db,cfg)
             print_json({'nt_workflow_links_created': lifecycle.link_nt(db,cfg)})
@@ -199,10 +258,18 @@ def main():
                     print_json(result)
             return int(any(r['status']!='succeeded' for r in results))
         elif args.command=='worker':
+            local = args.browser_only
+            if local and sys.platform != 'win32':
+                raise ValueError('--browser-only requires a Windows desktop with Brave.')
+            owner = browser_owner(db)
+            print(f'AusTender and Victoria scheduled owner: {owner}', flush=True)
+            if local and owner != 'windows' and not args.check:
+                raise ValueError('First assign these sources with python -m app.cli browser-owner windows')
             try:
-                show_browser_schedule(db, cfg)
+                if args.check or local or owner == 'main':
+                    show_browser_schedule(db, cfg)
             except FetchError as exc:
-                if args.check:
+                if args.check or local:
                     raise
                 # Report the problem now. Each due job also records its failure
                 # with the normal retry delay, without blocking the other sources.
@@ -210,41 +277,52 @@ def main():
             if args.check:
                 return 0
             base_cfg=settings()
-            poll=min(base_cfg.poll_seconds,10)
-            log.info('Scheduler started; poll=%ds. Ctrl+C stops it.',poll)
+            poll=60 if local else min(base_cfg.poll_seconds,10)
+            log.info('%s started; poll=%ds. Ctrl+C stops it.',
+                     'Windows browser-only scheduler' if local else 'Main scheduler', poll)
             next_cleanup=next_retention=0
             while True:
                 try:
                     cfg=settings_service.effective_config(db,base_cfg)
-                    settings_service.heartbeat(db,'idle')
-                    if time.monotonic() >= next_cleanup:
+                    if local:
+                        if browser_owner(db) != 'windows':
+                            log.info('Browser assignment changed. Windows scheduler stopped.')
+                            return 0
+                    else:
+                        settings_service.heartbeat(db,'idle')
+                    if not local and time.monotonic() >= next_cleanup:
                         accounts.cleanup(db)
                         from app.services.settings_service import cleanup_history
                         cleanup_history(db)
                         next_cleanup=time.monotonic()+3600
                     for source_id in collector.due_sources(db,cfg):
+                        if local and source_id not in BROWSER_SOURCES:
+                            continue
                         # Reload settings for each source before claiming a lease.
                         cfg=settings_service.effective_config(db,base_cfg)
-                        if not cfg.sources[source_id].enabled:
+                        if not cfg.sources[source_id].enabled or not scheduled_here(db, source_id, local):
                             continue
                         try:
-                            settings_service.heartbeat(db,'collecting',source_id)
+                            if not local:
+                                settings_service.heartbeat(db,'collecting',source_id)
                             collect_due_source(db, cfg, source_id)
                         except BusyError:
                             log.info('Source %s already running',source_id)
                         except Exception as exc:
                             log.error('Source %s: %s',source_id,safe_error(exc))
                         finally:
-                            settings_service.heartbeat(db,'idle')
-                    if time.monotonic() >= next_retention:
+                            if not local:
+                                settings_service.heartbeat(db,'idle')
+                    if not local and time.monotonic() >= next_retention:
                         next_retention=time.monotonic()+60
                         report=lifecycle.daily_cleanup(db,cfg)
                         if report is not None:
                             log.info('Retention: %s',report)
                 except Exception as exc:
                     log.error('Scheduler failed: %s',safe_error(exc))
-                    try: settings_service.heartbeat(db,'error',error=safe_error(exc))
-                    except Exception: pass
+                    if not local:
+                        try: settings_service.heartbeat(db,'error',error=safe_error(exc))
+                        except Exception: pass
                 time.sleep(poll)
         return 0
     except KeyboardInterrupt:
