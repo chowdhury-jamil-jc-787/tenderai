@@ -577,6 +577,27 @@ class Settings:
 
             sources[spec.id] = spec
 
+        # The older VPS catalogue has an NT placeholder with no endpoint.
+        # Match the category 4 adapter used on Windows. Leave configured
+        # sources untouched, including an explicitly disabled nt_html entry.
+        nt = sources.get('nt_tenders')
+        if nt is not None and nt.format == 'deferred' and not nt.url:
+            from app.adapters import nt_html
+
+            sources[nt.id] = Source.parse({
+                'id': nt.id,
+                'name': nt.name,
+                'website': nt_html.BASE + '/Tender/Search/Current',
+                'format': 'nt_html',
+                'url': nt_html.page_url(1),
+                'allowed_hosts': [nt_html.HOST],
+                'timezone': 'Australia/Darwin',
+                'default_status': 'open',
+                'interval_seconds': nt.interval_seconds,
+                'attribution': nt.attribution or 'NT Government public tender listings',
+                'enabled': True,
+            })
+
         # Older TenderMate deployments either omitted Victoria from the
         # AusTender catalogue or carried a disabled, endpoint-free placeholder.
         # Resolve that legacy state in memory. Keep configured sources (even
