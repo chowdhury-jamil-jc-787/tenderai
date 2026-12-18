@@ -2,6 +2,7 @@
 
 from math import isfinite
 import re
+from urllib.parse import urlsplit, parse_qs
 
 from app.normalization import effective_status
 
@@ -23,6 +24,12 @@ ELECTRICAL_CATEGORIES = frozenset({
     'electrical installation',
     'electrical maintenance',
     'lighting',
+    # Buying for Victoria UNSPSC family names and observed subcategories.
+    'electrical systems and lighting and components and accessories and supplies',
+    'electronic components and supplies',
+    'electrical equipment and components and supplies',
+    'exterior lighting fixtures and accessories',
+    'lighting fixtures and accessories',
 })
 
 
@@ -39,6 +46,9 @@ ELECTRICAL_SCOPE = re.compile(
     r'light\s+fittings?|luminaires?|data\s+cabling|'
     r'structured\s+cabling|communications?\s+cabling|'
     r'ev\s+charg(?:ing|ers?)|electric\s+vehicle\s+charg(?:ing|ers?)|'
+    r'substations?|transformers?|high[- ]voltage|low[- ]voltage|solar (?:pv|panels?|power)|'
+    r'photovoltaic|electricity (?:network|supply|distribution)|streetlights?|street lighting|'
+    r'power (?:supply|systems?|generation)|battery energy storage|ups systems?|'
     r'test\s+and\s+tag|electronic\s+components?)\b',
     re.IGNORECASE,
 )
@@ -90,6 +100,53 @@ def scope_text(record):
 # ELECTRICAL RELEVANCE FILTER
 # =========================================================
 
+def vic_electrical_category_match(record):
+    """Match the confirmed upstream VIC UNSPSC families (39 and 32).
+
+    The VIC adapter captures the official category codes. Normalization
+    wraps adapter fields in raw_payload['fields']; support raw rows too.
+    Scope this exception to the public Buying for Victoria tender URL.
+    """
+    try:
+        url = urlsplit(record.get('tender_url') or '')
+        ids = parse_qs(url.query).get('id', [])
+        if (
+            url.scheme != 'https'
+            or url.hostname != 'www.tenders.vic.gov.au'
+            or url.port not in (None, 443)
+            or url.username is not None
+            or url.password is not None
+            or url.path.rstrip('/') != '/tender/view'
+            or len(ids) != 1
+            or not ids[0].isdigit()
+        ):
+            return False
+    except (ValueError, TypeError):
+        return False
+
+    payload = record.get('raw_payload')
+    if not isinstance(payload, dict):
+        return False
+
+    fields = payload.get('fields', payload)
+    if not isinstance(fields, dict):
+        return False
+
+    filter_ids = fields.get('category_filter_ids')
+    codes = fields.get('unspsc_codes')
+    if (
+        not isinstance(filter_ids, (list, tuple))
+        or {str(value) for value in filter_ids} != {'103416', '103311'}
+        or not isinstance(codes, (list, tuple))
+    ):
+        return False
+
+    return any(
+        re.fullmatch(r'(?:39|32)\d{6}', str(code)) is not None
+        for code in codes
+    )
+
+
 def electrical_match(record, cfg):
     """
     Accept electrical marketplace categories OR
@@ -109,7 +166,9 @@ def electrical_match(record, cfg):
     )
 
     return bool(
-        categories & target_categories
+        vic_electrical_category_match(record)
+        or categories & target_categories
+        or any(ELECTRICAL_SCOPE.search(category) for category in categories)
 
         or ELECTRICAL_SCOPE.search(
             scope_text(record)

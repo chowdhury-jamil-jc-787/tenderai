@@ -1,3 +1,5 @@
+> **Current version** — [Start here](START_HERE.md) covers the five enabled websites, updated collection policy, mobile API and retention. It supersedes conflicting examples in this earlier reference.
+
 # Engineering and security decisions (V2)
 
 ## Source-backed research

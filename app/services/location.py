@@ -1,4 +1,4 @@
-"""Conservative NSW project geocoding using public government data.
+"""Conservative Australian project geocoding using public government data.
 
 Gazetteer points are representative locations, not surveyed work footprints.
 Named places are assessed using conservative locality bounds, never a nearest
@@ -570,6 +570,59 @@ class LocationResolver:
                 self._base = point[:2]
         return self._base
 
+    def _interstate(self, record, state):
+        """Use an exact state-qualified locality, never the nearest name or a buyer."""
+        unknown = {'verified': False, 'reason': 'site_unconfirmed'}
+        site = plain_text(record.get('location')).strip(' ,.;')
+        text = plain_text(record.get('title')) + ' ' + plain_text(record.get('description'))
+        if MULTIPLE.search(text) or NON_SITE.search(site):
+            return unknown
+        if not site:
+            # Allow an explicitly labelled project site or a town at the end of a title.
+            candidates = [SITE_LABEL.sub('', x.strip()) for x in
+                          (record.get('description') or '').splitlines() if SITE_LABEL.match(x.strip())]
+            if not candidates:
+                title = plain_text(record.get('title'))
+                if NON_SITE.search(title):
+                    return unknown
+                candidates = TITLE_CUE.split(title)[1:]
+            if len(candidates) != 1:
+                return unknown
+            site = candidates[0].strip(' ,.;')
+        site = re.sub(r'[, ]+Australia$', '', site, flags=re.I)
+        suffix = STATE_SUFFIX.search(site)
+        if suffix:
+            if state_code(suffix[1]) != state:
+                return unknown
+            site = site[:suffix.start()].strip(' ,')
+        site = re.sub(r'\s+\d{4}$', '', site)
+        addr = ADDRESS_PATTERN.fullmatch(site)
+        if addr:
+            site = addr['suburb']
+        if (not SUBURB_PATTERN.fullmatch(site) or SITE_SPLIT.search(site)
+                or re.search(r'\b(?:metro(?:politan)?|regional|statewide|various|region|district|area|all)\b', site, re.I)
+                or state_code(site) == state):
+            return unknown
+        results = self._gazetteer((site,), LOCALITY_FEATURES)
+        points = {(lat, lon) for name, kind, authority, lat, lon in (results or ())
+                  if authority == state and name == compact(site)}
+        if len(points) != 1:
+            return unknown
+        lat, lon = points.pop()
+        return self.project_point(site, state, lat, lon, 'gazetteer_locality')
+
+    def project_point(self, site, state, lat, lon, precision):
+        lat, lon = coordinate(lat, lon)
+        if not (-45 <= lat <= -9 and 110 <= lon <= 155):
+            return {'verified': False, 'reason': 'outside_australia'}
+        point = dict(latitude=lat, longitude=lon, precision=precision, location=site)
+        result = dict(verified=True, country='Australia', state=state, location=site,
+                      sites=[point], reason=None, verified_point=True)
+        if self.cfg.base_latitude is not None or self.cfg.base_address:
+            d = haversine_km(*self.base_coordinates(), lat, lon)
+            result.update(distance_km=d, distance_min_km=d, distance_max_km=d)
+        return result
+
     def resolve(self, record, *, confirmed_locations=None):
         """Return the mapping consumed by filters.selected(location_match=...)."""
         def unknown(reason):
@@ -585,6 +638,8 @@ class LocationResolver:
         else:
             stated = state_code(record.get('state'))
             if stated and stated != 'NSW':
+                if stated in {'WA','VIC','SA','ACT','QLD','NT','TAS'}:
+                    return self._interstate(record, stated)
                 return unknown('state_not_allowed')
             text = plain_text(record.get('title')) + '\n' + plain_text(record.get('description'), multiline=True)
             sites = site_candidates(record)

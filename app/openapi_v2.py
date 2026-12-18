@@ -88,7 +88,7 @@ def extend_spec(spec):
                 'available_links':integer(minimum=0),'missing_count':integer(nullable=True),'status':string(),
                 'files_downloaded':boolean()}),'original_tender_url':string(nullable=True),'provider_detail_access':string()}))
     schemas['CollectionSummary']['properties'].update(not_modified=boolean(),location_cache_hits=integer(),
-        retained_candidates=integer(description='All unique valid feed records'),discarded=integer(description='Zero for a valid complete feed'),
+        retained_candidates=integer(description='Unique rows retained after the collection policy'),discarded=integer(description='Non-electrical entries skipped before persistence'),
         classification_counts=obj({name:integer(minimum=0) for name in MATCH_STATUSES}))
     schemas['TenderStats']['properties'].update(current_all_open=integer(),electrical_total=integer(),
         current_open=integer(description='Current count matching the configurable default list'),
@@ -112,7 +112,7 @@ def extend_spec(spec):
             param('match_status',enum=MATCH_STATUSES+['all'],description='Optional snapshot classification; review/rejected endpoints have fixed classes.')])
         op['summary']='List stored tenders with optional filters' if path in ('/api/tenders','/api/tenders/latest') else op['summary']
         op['description']='Dynamic filters are applied to MySQL without another collection. Use scope=all&current_only=false&status=all for every stored record. Review/rejected use the saved snapshot class.'
-    paths['/api/sources/{source_id}/fetch']['post']['description']='Collect all valid structured records atomically when due. Retain previous data on failure; respect intervals and Retry-After. Returns 409 when not due.'
+    paths['/api/sources/{source_id}/fetch']['post']['description']='Collect eligible records when due. Apply electrical selection before persistence. Retain previous data on failure; respect intervals and Retry-After. Returns 409 when not due.'
     paths['/api/tenders/stats']['get']['description']='Total stored history, configurable default count, all current open count, electrical total and snapshot classification counts.'
     id_param=[param('id','integer',location='path',format='int64',minimum=1)]
     source_param=[param('source_id',location='path',example='vendorpanel')]
@@ -152,6 +152,9 @@ def extend_spec(spec):
     add('/api/tenders/{id}/details','patch','Add authorised tender scope, contacts and document links','Tenders',schema='TenderResponse',request='SupplementRequest',parameters=id_param,permission='tenders.review')
     add('/api/favourites','get','List your saved tenders','Favourites',schema='TenderPage',parameters=page,permission='favourites.manage')
     for method,title in [('put','Save favourite'),('delete','Remove favourite')]:
+        add('/api/tenders/combined/{combined_id}/favorite', method, title + ' by combined ID',
+            'Favourites', parameters=[param('combined_id','integer',location='path',format='int64', minimum=2)],
+            permission='favourites.manage', description='Uses combined_id from /api/tenders/all. Requires a user token.')
         add('/api/favourites/{id}',method,title,'Favourites',parameters=id_param,permission='favourites.manage')
     add('/api/worker/status','get','Scheduler heartbeat and state','System',schema='WorkerResponse',legacy=True)
     add('/api/settings/filters','get','Current default filters','Settings',schema='FilterResponse',legacy=True)

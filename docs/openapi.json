@@ -796,7 +796,7 @@
     "/api/sources/{source_id}/fetch": {
       "post": {
         "summary": "Fetch and commit one source",
-        "description": "Collect all valid structured records atomically when due. Retain previous data on failure; respect intervals and Retry-After. Returns 409 when not due.",
+        "description": "Collect eligible records when due. Apply electrical selection before persistence. Retain previous data on failure; respect intervals and Retry-After. Returns 409 when not due.",
         "tags": [
           "Collection"
         ],
@@ -947,6 +947,307 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BatchResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorised",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Source busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Collection or upstream service failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Database unavailable or schema not ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited; retry later",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/nt/tenders": {
+      "get": {
+        "summary": "List NT tenders from dedicated table",
+        "description": "NT-only storage. IDs are local to NT; no NSW or CBD filter applies.",
+        "tags": [
+          "Tenders"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Default min(50, API_MAX_PAGE_SIZE); configured cap applies.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Use next_cursor from the previous response; keep other filters unchanged.",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "current_only",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          }
+        ],
+        "security": [
+          {
+            "UserToken": []
+          },
+          {
+            "ReadKey": []
+          },
+          {
+            "AdminKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenderPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorised",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Source busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Collection or upstream service failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Database unavailable or schema not ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Rate limited; retry later",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/nt/tenders/{id}": {
+      "get": {
+        "summary": "NT tender details",
+        "description": "NT-specific ID, not the shared tender table ID.",
+        "tags": [
+          "Tenders"
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          }
+        ],
+        "security": [
+          {
+            "UserToken": []
+          },
+          {
+            "ReadKey": []
+          },
+          {
+            "AdminKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenderResponse"
                 }
               }
             }
@@ -6440,6 +6741,262 @@
         }
       }
     },
+    "/api/tenders/combined/{combined_id}/favorite": {
+      "put": {
+        "summary": "Save favourite by combined ID",
+        "description": "Uses combined_id from /api/tenders/all. Requires a user token. Required permission: favourites.manage.",
+        "tags": [
+          "Favourites"
+        ],
+        "parameters": [
+          {
+            "name": "combined_id",
+            "in": "path",
+            "required": true,
+            "description": "",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 2
+            }
+          }
+        ],
+        "security": [
+          {
+            "UserToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorised",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Source busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Collection or upstream service failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Database unavailable or schema not ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Remove favourite by combined ID",
+        "description": "Uses combined_id from /api/tenders/all. Requires a user token. Required permission: favourites.manage.",
+        "tags": [
+          "Favourites"
+        ],
+        "parameters": [
+          {
+            "name": "combined_id",
+            "in": "path",
+            "required": true,
+            "description": "",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 2
+            }
+          }
+        ],
+        "security": [
+          {
+            "UserToken": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorised",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Source busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Collection or upstream service failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Database unavailable or schema not ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/favourites/{id}": {
       "put": {
         "summary": "Save favourite",
@@ -7522,6 +8079,16 @@
           },
           {
             "name": "fit_with",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "goes_with",
             "in": "query",
             "required": false,
             "description": "",
@@ -8615,6 +9182,7 @@
               "type": "string",
               "enum": [
                 "fit_with",
+                "goes_with",
                 "type_of_work",
                 "source",
                 "organisation",
@@ -8980,6 +9548,383 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/OpportunitySettings"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/tenders/all": {
+      "get": {
+        "summary": "List all stored tenders from every website",
+        "description": "Reads NT and shared tenders using the configured electrical policy. Includes all statuses. Counts by source are supplied on the first page. Each id remains the original table ID; combined_id is globally unique across the two tables.",
+        "tags": [
+          "Tenders"
+        ],
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "Use the next_cursor from this endpoint.",
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "example": "vendorpanel"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "maxLength": 200
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fit_with",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "goes_with",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "assigned_person",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "type_of_work",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "tab",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "published_date",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "published_from",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "published_to",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "summary_only",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "closing_days",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365
+            }
+          }
+        ],
+        "security": [
+          {
+            "ReadKey": []
+          },
+          {
+            "AdminKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CombinedTenderPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorised",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Source busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Collection or upstream service failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Database unavailable or schema not ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "List mobile tenders with server-side pagination",
+        "description": "Read-only POST. Returns up to 50 tenders or tab counts when summary_only is true. Keep filters unchanged when requesting the next cursor.",
+        "tags": [
+          "Tenders"
+        ],
+        "parameters": [],
+        "security": [
+          {
+            "ReadKey": []
+          },
+          {
+            "AdminKey": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MobileTenderResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorised",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Source busy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal server error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Collection or upstream service failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Database unavailable or schema not ready",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope"
+                }
+              }
+            }
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MobileTenderPageRequest"
+              },
+              "example": {
+                "limit": 50,
+                "tab": "opening",
+                "source_id": "all"
               }
             }
           }
@@ -9926,11 +10871,11 @@
           },
           "retained_candidates": {
             "type": "integer",
-            "description": "All unique valid feed records"
+            "description": "Unique rows retained after the collection policy"
           },
           "discarded": {
             "type": "integer",
-            "description": "Zero for a valid complete feed"
+            "description": "Non-electrical entries skipped before persistence"
           },
           "classification_counts": {
             "type": "object",
@@ -10119,11 +11064,11 @@
               },
               "retained_candidates": {
                 "type": "integer",
-                "description": "All unique valid feed records"
+                "description": "Unique rows retained after the collection policy"
               },
               "discarded": {
                 "type": "integer",
-                "description": "Zero for a valid complete feed"
+                "description": "Non-electrical entries skipped before persistence"
               },
               "classification_counts": {
                 "type": "object",
@@ -10301,11 +11246,11 @@
               },
               "retained_candidates": {
                 "type": "integer",
-                "description": "All unique valid feed records"
+                "description": "Unique rows retained after the collection policy"
               },
               "discarded": {
                 "type": "integer",
-                "description": "Zero for a valid complete feed"
+                "description": "Non-electrical entries skipped before persistence"
               },
               "classification_counts": {
                 "type": "object",
@@ -10428,6 +11373,9 @@
             "enum": [
               "rss",
               "json",
+              "nt_html",
+              "wa_html",
+              "vic_html",
               "deferred"
             ]
           },
@@ -10453,6 +11401,7 @@
             "type": "string",
             "enum": [
               "structured_endpoint_identified",
+              "public_html_endpoint_configured",
               "deferred_no_verified_api"
             ]
           },
@@ -12108,6 +13057,11 @@
             "minLength": 1,
             "maxLength": 120
           },
+          "goes_with": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
           "notes": {
             "type": "string",
             "minLength": 1,
@@ -12242,6 +13196,10 @@
             "nullable": true
           },
           "assigned_person": {
+            "type": "string",
+            "nullable": true
+          },
+          "goes_with": {
             "type": "string",
             "nullable": true
           },
@@ -12606,6 +13564,7 @@
                 "description",
                 "distance_from_cbd_km",
                 "fit_with",
+                "goes_with",
                 "latitude",
                 "location",
                 "longitude",
@@ -12734,6 +13693,12 @@
                 "type": "object",
                 "properties": {
                   "fit_with": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "goes_with": {
                     "type": "array",
                     "items": {
                       "type": "string"
@@ -12937,6 +13902,435 @@
           "status_code",
           "message",
           "result"
+        ]
+      },
+      "CombinedTender": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Tender"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "combined_id": {
+                "type": "integer",
+                "format": "int64"
+              },
+              "storage": {
+                "type": "string",
+                "enum": [
+                  "nt",
+                  "shared"
+                ]
+              },
+              "opening_at": {
+                "type": "string",
+                "nullable": true
+              },
+              "type_of_work": {
+                "type": "string",
+                "nullable": true
+              },
+              "source": {
+                "type": "string",
+                "nullable": true
+              },
+              "source_name": {
+                "type": "string",
+                "nullable": true
+              },
+              "authority_council": {
+                "type": "string",
+                "nullable": true
+              },
+              "province": {
+                "type": "string",
+                "nullable": true
+              },
+              "goes_with": {
+                "type": "string",
+                "nullable": true
+              },
+              "assigned_person": {
+                "type": "string",
+                "nullable": true
+              },
+              "fit_with": {
+                "type": "string",
+                "nullable": true
+              },
+              "workflow": {
+                "type": "string",
+                "nullable": true
+              },
+              "favorite_url": {
+                "type": "string",
+                "nullable": true
+              },
+              "share_url": {
+                "type": "string",
+                "nullable": true
+              },
+              "cbd_name": {
+                "type": "string",
+                "nullable": true
+              },
+              "cbd_distance_origin": {
+                "type": "string",
+                "nullable": true
+              },
+              "deadline_at": {
+                "type": "string",
+                "nullable": true
+              },
+              "opportunity_id": {
+                "type": "integer",
+                "nullable": true
+              },
+              "version": {
+                "type": "integer"
+              },
+              "time_left_seconds": {
+                "type": "integer",
+                "nullable": true
+              },
+              "distance_from_cbd_km": {
+                "type": "number",
+                "format": "double",
+                "nullable": true
+              },
+              "is_favorite": {
+                "type": "boolean"
+              },
+              "team_favorite": {
+                "type": "boolean"
+              },
+              "personal_favorite": {
+                "type": "boolean"
+              },
+              "is_submitted": {
+                "type": "boolean"
+              },
+              "is_discarded": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "combined_id",
+              "storage"
+            ]
+          }
+        ]
+      },
+      "CombinedTenderPage": {
+        "type": "object",
+        "properties": {
+          "status_code": {
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CombinedTender"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "open_source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "status_code",
+          "message",
+          "count",
+          "has_more",
+          "next_cursor",
+          "results"
+        ]
+      },
+      "MobileTenderPageRequest": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 50
+          },
+          "tab": {
+            "type": "string",
+            "enum": [
+              "opening",
+              "favorite",
+              "closing_soon",
+              "all"
+            ],
+            "default": "opening"
+          },
+          "source_id": {
+            "type": "string",
+            "maxLength": 60,
+            "default": "all"
+          },
+          "q": {
+            "type": "string",
+            "maxLength": 200,
+            "default": ""
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Opaque next_cursor from the preceding mobile page."
+          },
+          "favorite_keys": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 600
+            },
+            "maxItems": 5000
+          },
+          "fit_keys": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 600
+            },
+            "maxItems": 5000
+          },
+          "summary_only": {
+            "type": "boolean",
+            "default": false
+          },
+          "published_date": {
+            "type": "string",
+            "description": "today or YYYY-MM-DD"
+          },
+          "published_from": {
+            "type": "string",
+            "description": "Start date or ISO timestamp"
+          },
+          "published_to": {
+            "type": "string",
+            "description": "End date or ISO timestamp"
+          },
+          "state": {
+            "type": "string"
+          },
+          "fit_with": {
+            "type": "string"
+          },
+          "goes_with": {
+            "type": "string"
+          },
+          "assigned_person": {
+            "type": "string"
+          },
+          "type_of_work": {
+            "type": "string"
+          },
+          "closing_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365
+          }
+        }
+      },
+      "MobileTenderPage": {
+        "type": "object",
+        "properties": {
+          "status_code": {
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": "string",
+            "nullable": true
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CombinedTender"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Returned on first page only."
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "open_source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "required": [
+          "status_code",
+          "message",
+          "count",
+          "has_more",
+          "next_cursor",
+          "results"
+        ]
+      },
+      "MobileTenderSummary": {
+        "type": "object",
+        "properties": {
+          "status_code": {
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          },
+          "tab_counts": {
+            "type": "object",
+            "properties": {
+              "opening": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "favorite": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "closing_soon": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "opening",
+              "favorite",
+              "closing_soon"
+            ]
+          },
+          "source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "open_source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "required": [
+          "status_code",
+          "message",
+          "tab_counts",
+          "source_counts"
+        ]
+      },
+      "MobileTenderResponse": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/MobileTenderPage"
+          },
+          {
+            "$ref": "#/components/schemas/MobileTenderSummary"
+          }
         ]
       }
     }

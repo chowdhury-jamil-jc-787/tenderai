@@ -86,11 +86,12 @@ def live():
 def health():
 
     db, cfg = context()
+    from app.models import NTTender, NTTenderRevision
     from app.models_v2 import User, UserSession, AppSetting, WorkerState, TenderRevision, LocationCache, Favourite, RefreshGrant, PasswordReset, RateBucket, AuditLog, TenderSupplement, Opportunity
 
     with db.transaction() as s:
 
-        for model in (User, UserSession, AppSetting, WorkerState, TenderRevision, LocationCache, Favourite, RefreshGrant, PasswordReset, RateBucket, AuditLog, TenderSupplement, Opportunity):
+        for model in (NTTender, NTTenderRevision, User, UserSession, AppSetting, WorkerState, TenderRevision, LocationCache, Favourite, RefreshGrant, PasswordReset, RateBucket, AuditLog, TenderSupplement, Opportunity):
             s.execute(select(model.__table__).limit(0))
         registered = set(
             s.scalars(select(SourceState.id))
@@ -180,6 +181,7 @@ def source(source_id):
             result=queries.source_dict(
                 spec,
                 s.get(SourceState, source_id),
+                cfg,
             )
         )
 
@@ -444,7 +446,7 @@ def nt_tender(id):
 def all_stored_tenders():
     from app.services.all_tender_queries import list_all_tenders
     db, cfg = context()
-    return response(**list_all_tenders(db, cfg, request.args))
+    return response(**list_all_tenders(db, cfg, request.args, user_id=g.principal['id']))
 
 # Mobile-only read pagination. POST carries local favorite keys without long URLs.
 @bp.post('/tenders/all')
@@ -452,5 +454,5 @@ def all_stored_tenders():
 def mobile_all_tender_page():
     from app.services.paged_tender_queries import mobile_page
     db, cfg = context()
-    return response(**mobile_page(db, cfg, request.get_json()))
+    return response(**mobile_page(db, cfg, request.get_json(), user_id=g.principal['id']))
 

@@ -18,6 +18,9 @@ from sqlalchemy.engine import URL, make_url
 
 
 ROOT = Path(__file__).resolve().parents[1]
+WA_HOST = 'www.tenders.wa.gov.au'
+WA_URL = ('https://' + WA_HOST + '/watenders/tender/search/tender-search.action'
+          '?action=advanced-tender-search-new-tenders')
 
 
 # =========================================================
@@ -236,11 +239,25 @@ class Source:
                 'rss',
                 'json',
                 'nt_html',
+                'wa_html', 'vic_html',
                 'deferred'
             }:
                 raise ValueError(
-                    'Only configured RSS/JSON and NT public HTML adapters are supported'
+                    'Only configured RSS/JSON, NT, VIC and WA public HTML adapters are supported'
                 )
+
+            if obj.format == 'vic_html':
+                from app.adapters.vic_html import SEARCH_URL, HOST
+                if (obj.id != 'vic_tenders' or obj.url != SEARCH_URL
+                        or obj.timezone != 'Australia/Melbourne' or obj.default_status != 'open'
+                        or any(host != HOST for host in obj.allowed_hosts)):
+                    raise ValueError('VIC requires the public electrical tender search')
+
+            if obj.format == 'wa_html':
+                if (obj.id != 'wa_tenders' or obj.url != WA_URL
+                        or obj.timezone != 'Australia/Perth' or obj.default_status != 'open'
+                        or any(host != WA_HOST for host in obj.allowed_hosts)):
+                    raise ValueError('WA requires the public New This Week search')
 
             if obj.format == 'nt_html':
                 if (obj.id != 'nt_tenders' or obj.url != 'https://tendersonline.nt.gov.au/Tender/SearchResults/Current?category=4&size=5&page=1'
@@ -423,6 +440,11 @@ class Settings:
     vendorpanel_min_interval: int = 3600
     legacy_keys_enabled: bool = True
     geo_checks_per_run: int = 12
+    # Explicit deployment policy. Bare Settings remains compatible with older integrations.
+    electrical_ingest: bool = False
+    daily_collection: bool = False
+    retention_days: int = 0
+    nt_workflow: bool = False
 
     # =====================================================
     # LOAD CONFIGURATION
@@ -540,6 +562,12 @@ class Settings:
 
         for item in raw:
 
+            # Upgrade the old WA placeholder without enabling it behind the
+            # operator's back. configure-source can then enable it in the DB.
+            if (isinstance(item, dict) and item.get('id') == 'wa_tenders'
+                    and item.get('format') == 'deferred' and not item.get('url')):
+                item = dict(item, format='wa_html', url=WA_URL, timezone='Australia/Perth',
+                            default_status='open', allowed_hosts=[WA_HOST])
             spec = Source.parse(item)
 
             if spec.id in sources:
@@ -902,6 +930,10 @@ class Settings:
             base_longitude=base_longitude,
             vendorpanel_min_interval=number('VENDORPANEL_MIN_INTERVAL_SECONDS', 3600, 60, 86400),
             legacy_keys_enabled=flag('LEGACY_API_KEYS_ENABLED', True),
+            electrical_ingest=flag('ELECTRICAL_INGEST_ONLY', True),
+            daily_collection=flag('DAILY_COLLECTION', True),
+            retention_days=number('TENDER_RETENTION_DAYS', 0, 0, 3650),
+            nt_workflow=flag('NT_SHARED_WORKFLOW', True),
             geo_checks_per_run=number('GEO_CHECKS_PER_RUN', 12, 0, 1000)
         )
 

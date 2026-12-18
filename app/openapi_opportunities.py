@@ -60,7 +60,7 @@ def extend_opportunities(spec):
             param('status',enum=['all','open','closed','cancelled','awarded','unknown']),param('max_distance_km','number',minimum=0,maximum=20100,description='Optional CBD radius, not office distance.'),
             param('include_unknown_distance','boolean',default=False),param('radius_enabled','boolean',default=True),
             param('electrical_only','boolean',default=False,description='Filter by fetched electrical relevance.'),
-            param('sort',enum=['newest','closing'],description='Default closing for Closing Soon, newest otherwise.')] + [param(k,maxLength=512) for k in ('q','state','source','type_of_work','fit_with','assigned_person')] + [page[0],param('cursor',description='Pass the returned next_cursor unchanged with the same filters and sort.')]
+            param('sort',enum=['newest','closing'],description='Default closing for Closing Soon, newest otherwise.')] + [param(k,maxLength=512) for k in ('q','state','source','type_of_work','fit_with','goes_with','assigned_person')] + [page[0],param('cursor',description='Pass the returned next_cursor unchanged with the same filters and sort.')]
     idp=[param('id','integer','path',minimum=1,format='int64')]
     def add(path,method,title,schema,*,parameters=(),request=None,permission='tenders.read',status=200,description=''):
         op=endpoint(title,'Opportunities',parameters,schema=schema,description=description+' Required permission: '+permission+'. UserToken only.')

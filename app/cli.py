@@ -1,15 +1,66 @@
 """One command set for independent probes, MySQL initialization and scheduling."""
 import argparse
+from importlib import import_module
 import json
 import logging
 from pathlib import Path
 import time
 from app.config import settings
 from app.db import Database
-from app.errors import BusyError, safe_error
-from app.services import collector,queries,accounts,settings_service
+from app.errors import BusyError, FetchError, safe_error
+from app.services import collector,queries,accounts,settings_service,lifecycle
 
 log=logging.getLogger(__name__)
+
+# Keep unrelated sources usable even when a browser dependency is missing.
+BROWSER_SOURCES = frozenset(('austender', 'vic_tenders'))
+
+
+def browser_adapter():
+    """Load the platform-aware adapter only when one of its sources is needed."""
+    name = 'app.adapters.local_brave'
+    try:
+        module = import_module(name)
+    except ModuleNotFoundError as exc:
+        if exc.name == name:
+            path = Path(__file__).resolve().parent / 'adapters' / 'local_brave.py'
+            raise FetchError(f'Missing browser adapter. Check the exact filename and path: {path}') from None
+        raise FetchError(f'Missing browser dependency: {exc.name}. Check requirements.txt.') from None
+    except ImportError as exc:
+        raise FetchError(f'Unable to import {exc.name or name}. Check the installed adapter files.') from None
+    required = ('preflight', 'preview', 'print_schedule', 'BrowserSource')
+    if not all(callable(getattr(module, key, None)) for key in required):
+        raise FetchError('Update app/adapters/local_brave.py to the Windows and Linux version.')
+    if not module.preflight():
+        raise FetchError('Update app/adapters/local_brave.py and live_tenders.py together.')
+    return module
+
+
+def show_browser_schedule(db, cfg):
+    """Read the effective settings before deciding whether a browser is required."""
+    if not any(source.enabled and source.id in BROWSER_SOURCES for source in cfg.sources.values()):
+        print('AusTender and Victoria are disabled or absent. No browser is required.', flush=True)
+        return
+    browser_adapter().print_schedule(db, cfg)
+
+
+class ScheduledBrowser:
+    """Defer setup until the collector owns the source lease and can record failures."""
+    def __init__(self, db, source_id):
+        self.db = db
+        self.source_id = source_id
+
+    def collect(self, cfg, capture=None):
+        source = collector.source_for(cfg, self.source_id)
+        reader = browser_adapter().BrowserSource(source, self.db)
+        return reader.collect(cfg, capture=capture)
+
+
+def collect_due_source(db, cfg, source_id):
+    if source_id in BROWSER_SOURCES:
+        return collector.collect(db, cfg, source_id, scheduled=True,
+                                 adapter=ScheduledBrowser(db, source_id))
+    return collector.collect(db, cfg, source_id, scheduled=True)
 
 
 def print_json(data):
@@ -19,12 +70,18 @@ def print_json(data):
 def parser():
     p=argparse.ArgumentParser(description='TEC Tender API V2')
     sub=p.add_subparsers(dest='command',required=True)
-    for name in ['init','sync-sources','sources','fetch-all','worker','serve','stats']:
+    for name in ['init','sync-sources','sources','fetch-all','serve','stats']:
         sub.add_parser(name)
+    worker = sub.add_parser('worker', help='Schedule all enabled sources with automatic browser selection')
+    worker.add_argument('--brave', action='store_true', help='Compatibility flag. Browser selection is automatic.')
+    worker.add_argument('--check', action='store_true', help='Check browser configuration and schedule without starting a worker')
+    retention = sub.add_parser('retention', help='Preview expired non-favourites')
+    retention.add_argument('--apply', action='store_true', help='Delete listed eligible records')
     sub.add_parser('schema-status',help='Read-only database table, column and index check')
     probe=sub.add_parser('probe',help='Test public feed without connecting to MySQL')
     probe.add_argument('source_id')
-    probe.add_argument('--save',action='store_true',help='Save raw public feed pages to probe-output/')
+    probe.add_argument('--brave', action='store_true', help='Compatibility flag for AusTender and Victoria browser previews')
+    probe.add_argument('--save',action='store_true',help='Use the direct HTTP probe and save raw public feed pages to probe-output/')
     fetch=sub.add_parser('fetch',help='Fetch and save one source immediately')
     fetch.add_argument('source_id')
     jobs=sub.add_parser('jobs')
@@ -55,18 +112,29 @@ def main():
             def capture(page,body):
                 directory=Path('probe-output')/args.source_id
                 directory.mkdir(parents=True,exist_ok=True)
-                ext={'rss':'xml','nt_html':'html'}.get(cfg.sources[args.source_id].format,'json')
+                ext={'rss':'xml','nt_html':'html','vic_html':'html'}.get(cfg.sources[args.source_id].format,'json')
                 path=directory/f'page-{page:03d}.{ext}'
                 path.write_bytes(body)
                 print(f'Saved {path}',flush=True)
-            print_json(collector.probe(cfg,args.source_id,capture=capture if args.save else None))
+            if args.brave and args.source_id not in BROWSER_SOURCES:
+                raise ValueError('Browser previews are available only for austender and vic_tenders.')
+            if args.brave and args.save:
+                raise ValueError('The browser preview does not save raw pages.')
+            if args.source_id in BROWSER_SOURCES and not args.save:
+                print_json(browser_adapter().preview(cfg, args.source_id))
+            else:
+                print_json(collector.probe(cfg,args.source_id,capture=capture if args.save else None))
             return 0
         db=Database(cfg)
         if args.command not in ('init', 'sync-sources', 'schema-status'):
             cfg=settings_service.effective_config(db,cfg)
         if args.command=='init':
             db.initialize()
-            print(f'Database ready; {collector.sync_sources(db,cfg)} sources registered.',flush=True)
+            collector.sync_sources(db,cfg)
+            print_json({'nt_workflow_links_created': lifecycle.link_nt(db,cfg)})
+            print(f'Database ready; {len(cfg.sources)} sources registered.',flush=True)
+        elif args.command=='retention':
+            print_json(lifecycle.clean(db,cfg,apply=args.apply))
         elif args.command=='schema-status':
             result=db.schema_status()
             print_json(result)
@@ -131,10 +199,20 @@ def main():
                     print_json(result)
             return int(any(r['status']!='succeeded' for r in results))
         elif args.command=='worker':
+            try:
+                show_browser_schedule(db, cfg)
+            except FetchError as exc:
+                if args.check:
+                    raise
+                # Report the problem now. Each due job also records its failure
+                # with the normal retry delay, without blocking the other sources.
+                log.error('Browser setup: %s. Other collectors will continue.', safe_error(exc))
+            if args.check:
+                return 0
             base_cfg=settings()
             poll=min(base_cfg.poll_seconds,10)
             log.info('Scheduler started; poll=%ds. Ctrl+C stops it.',poll)
-            next_cleanup=0
+            next_cleanup=next_retention=0
             while True:
                 try:
                     cfg=settings_service.effective_config(db,base_cfg)
@@ -151,13 +229,18 @@ def main():
                             continue
                         try:
                             settings_service.heartbeat(db,'collecting',source_id)
-                            collector.collect(db,cfg,source_id,scheduled=True)
+                            collect_due_source(db, cfg, source_id)
                         except BusyError:
                             log.info('Source %s already running',source_id)
                         except Exception as exc:
                             log.error('Source %s: %s',source_id,safe_error(exc))
                         finally:
                             settings_service.heartbeat(db,'idle')
+                    if time.monotonic() >= next_retention:
+                        next_retention=time.monotonic()+60
+                        report=lifecycle.daily_cleanup(db,cfg)
+                        if report is not None:
+                            log.info('Retention: %s',report)
                 except Exception as exc:
                     log.error('Scheduler failed: %s',safe_error(exc))
                     try: settings_service.heartbeat(db,'error',error=safe_error(exc))

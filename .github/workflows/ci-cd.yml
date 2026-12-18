@@ -8,6 +8,12 @@ on:
     branches: [master]
 
   workflow_dispatch:
+    inputs:
+      check_only:
+        description: 'Check live AusTender and Victoria access on the current VPS without deploying'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -73,7 +79,28 @@ jobs:
 
       - name: Validate Python syntax
         run: |
-          python -m compileall -q app tests run.py wsgi.py setup_env.py
+          python -m compileall -q app tests run.py wsgi.py setup_env.py live_tenders.py local_tenders.py
+
+      - name: Validate browser worker without contacting the portals
+        shell: bash
+        run: |
+          set -euo pipefail
+          git ls-files --error-unmatch -- app/cli.py app/adapters/local_brave.py live_tenders.py local_tenders.py
+          python -m playwright install chromium --no-shell --no-remove --dry-run
+          python - <<'PY'
+          from app import cli
+          import live_tenders
+
+          adapter = cli.browser_adapter()
+          if set(adapter.SOURCES) != {'austender', 'vic_tenders'} or cli.BROWSER_SOURCES != set(adapter.SOURCES):
+              raise SystemExit('Unexpected browser source configuration')
+          if not cli.parser().parse_args(['worker', '--check']).check:
+              raise SystemExit('Missing worker schedule check')
+          options = live_tenders.browser_options()
+          if not (options['headless'] and options['chromium_sandbox']):
+              raise SystemExit('Expected sandboxed headless Chromium on Linux')
+          print('PASS: browser worker imports and Linux configuration')
+          PY
 
       - name: Run automated tests
         run: |
@@ -106,7 +133,7 @@ jobs:
   # =====================================================
 
   deploy:
-    name: Deploy to tenderai.ampecportal.com
+    name: ${{ github.event_name == 'workflow_dispatch' && inputs.check_only && 'Check live VPS access' || 'Deploy to tenderai.ampecportal.com' }}
 
     needs: test
 
@@ -114,7 +141,7 @@ jobs:
 
     runs-on: ubuntu-24.04
 
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     concurrency:
       group: tender-api-production
@@ -134,6 +161,7 @@ jobs:
       # =================================================
 
       - name: Package application
+        if: github.event_name != 'workflow_dispatch' || !inputs.check_only
         shell: bash
         run: |
           set -euo pipefail
@@ -151,18 +179,31 @@ jobs:
             requirements.txt \
             requirements-dev.txt \
             run.py \
+            local_tenders.py \
+            live_tenders.py \
             setup_env.py \
-            wsgi.py
+            wsgi.py \
+            ':(exclude)*.bak' \
+            ':(exclude)*.zip'
+
+          tar -tzf "$RUNNER_TEMP/tender.tar.gz" > "$RUNNER_TEMP/tender-files.txt"
+          for file in app/cli.py app/adapters/local_brave.py live_tenders.py local_tenders.py; do
+            grep -Fx -- "$file" "$RUNNER_TEMP/tender-files.txt" || {
+              echo "Required browser file missing from deployment: $file"
+              exit 1
+            }
+          done
 
       # =================================================
       # CONNECT AND DEPLOY
       # =================================================
 
-      - name: Deploy application to VPS
+      - name: Deploy application or check current VPS
 
         shell: bash
 
         env:
+          CHECK_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.check_only }}
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USERNAME: ${{ secrets.VPS_USERNAME }}
           VPS_SSH_PORT: ${{ secrets.VPS_SSH_PORT }}
@@ -206,6 +247,36 @@ jobs:
           )
 
           remote="$VPS_USERNAME@$VPS_HOST"
+
+          # Manual diagnostics use the installed code. No upload, migration or restart.
+          if [[ "$CHECK_ONLY" == true ]]; then
+            ssh -p "$VPS_SSH_PORT" "${opts[@]}" "$remote" 'bash -s' <<'REMOTE_CHECK'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd /home/ampecportal/tenderai.ampecportal.com
+          export ENV_FILE=/home/ampecportal/.tender-api.env
+          export PYTHONDONTWRITEBYTECODE=1
+          [[ $(id -un) == ampecportal && -r "$ENV_FILE" ]]
+          .venv/bin/python -m app.cli worker --check
+          failed=0
+          for source in austender vic_tenders; do
+            echo "Read-only live probe: $source"
+            # Do not copy portal content, response bodies or notice titles to Actions.
+            if ! .venv/bin/python -m app.cli probe "$source" | awk '
+              /^(AusTender|Victoria)( detail)? \| HTTP [0-9][0-9][0-9]$/ ||
+              /^  "(received|eligible)": [0-9]+,$/ ||
+              /^  "database_changes": false$/ { print }
+              /^  "warnings": \[$/ { print "The listing returned warnings. Check detail access." }
+            '; then
+              echo "Live probe failed for $source. No data was saved."
+              failed=1
+            fi
+          done
+          exit "$failed"
+          REMOTE_CHECK
+            echo "VPS listing probes passed. No deployment was performed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
 
           archive="/home/ampecportal/.tender-upload-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.tar.gz"
 
@@ -260,6 +331,8 @@ jobs:
             requirements.txt
             requirements-dev.txt
             run.py
+            local_tenders.py
+            live_tenders.py
             setup_env.py
             wsgi.py
             .venv
@@ -299,7 +372,7 @@ jobs:
                   if (( changed )); then
 
                     for item in "${installed[@]}"; do
-                      rm -rf -- "$APP/$item" || restore_failed=1
+                      rm -rf -- "${APP:?}/${item:?}" || restore_failed=1
                     done
 
                     for item in "${moved[@]}"; do
@@ -390,6 +463,11 @@ jobs:
             [[ $($SYSTEMCTL show "$unit" -p LoadState --value) == loaded ]]
           done
 
+          [[ $("$SYSTEMCTL" show "$WORKER" -p User --value) == "$(id -un)" ]] || {
+            echo 'The deployment and worker accounts must match for the private Chromium cache.'
+            exit 1
+          }
+
           sudo -n -l "$SYSTEMCTL" stop "$API" "$WORKER" >/dev/null
           sudo -n -l "$SYSTEMCTL" start "$API" "$WORKER" >/dev/null
           sudo -n -l "$SYSTEMCTL" start "$API" >/dev/null
@@ -410,7 +488,8 @@ jobs:
             --no-same-permissions \
             -C "$stage/incoming"
 
-          if find "$stage/incoming" -type l -print -quit | grep -q .; then
+          link=$(find "$stage/incoming" -type l -print -quit)
+          if [[ -n "$link" ]]; then
             echo 'Symbolic links are not allowed.'
             exit 1
           fi
@@ -441,6 +520,108 @@ jobs:
             --disable-pip-version-check \
             -r "$stage/incoming/requirements.txt" \
             -w "$stage/wheels"
+
+          install_runtime() {
+            "$1" -m pip install \
+              --disable-pip-version-check \
+              --no-index \
+              --find-links="$stage/wheels" \
+              -r requirements.txt
+            "$1" -m pip check
+          }
+
+          # Use the worker account, its private cache and the same sandbox settings.
+          # Never source the production .env as shell code or give it to Chromium.
+          export HOME=/home/ampecportal
+          # Keep smoke tests from leaving bytecode beside the live reader files on rollback.
+          export PYTHONDONTWRITEBYTECODE=1
+          unset XDG_CACHE_HOME PLAYWRIGHT_BROWSERS_PATH TENDER_CHROMIUM_EXECUTABLE
+          worker_prefix=()
+          if command -v setpriv >/dev/null; then
+            worker_prefix=(setpriv --no-new-privs)
+          fi
+
+          verify_browser() {
+            "${worker_prefix[@]}" "$1" - "$ENV_PATH" "$APP" "$2" <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          from dotenv import dotenv_values
+
+          env_file, public_dir, phase = sys.argv[1:]
+          config = dotenv_values(env_file)
+          for name in ('XDG_CACHE_HOME', 'PLAYWRIGHT_BROWSERS_PATH', 'TENDER_CHROMIUM_EXECUTABLE'):
+              if config.get(name):
+                  os.environ[name] = config[name]
+
+          executable = os.environ.get('TENDER_CHROMIUM_EXECUTABLE', '').strip()
+          cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+          path = Path(executable or os.environ.get('PLAYWRIGHT_BROWSERS_PATH') or cache / 'ms-playwright')
+          if not path.is_absolute() or path.resolve().is_relative_to(Path(public_dir).resolve()):
+              raise SystemExit('Configure an absolute Chromium path outside the public application directory.')
+
+          def run(*args):
+              result = subprocess.run([sys.executable, *args], check=False)
+              if result.returncode:
+                  raise SystemExit('Chromium setup or offline browser check failed. See the preceding error.')
+
+          if phase == 'prepare' and not executable:
+              # Keep earlier browser revisions usable if the previous release needs to restart.
+              run('-m', 'playwright', 'install', 'chromium', '--no-shell', '--no-remove', '--no-progress')
+          run('live_tenders.py', '--check-browser')
+          PY
+          }
+
+          # Do all downloads and the first real browser launch while production is running.
+          echo "Checking staged Python environment and headless Chromium"
+          (
+            cd "$stage/incoming"
+            install_runtime "$stage/build-venv/bin/python"
+            # The private VPS configuration can differ from both Windows and .env.example.
+            # Check it before touching running services. Never copy credentials from Git.
+            ENV_FILE="$ENV_PATH" "$stage/build-venv/bin/python" - <<'PY'
+          from pathlib import Path
+          from sqlalchemy import inspect
+          from app.config import settings
+          from app.db import Database
+          from app.models_v2 import AppSetting
+          from app.services.settings_service import effective_config
+          from live_tenders import AUS, VIC, URLS
+
+          try:
+              cfg = settings()
+              url = cfg.database_url
+              # A first installation may have no settings table yet.
+              if url.get_backend_name() == 'mysql' or (url.database and Path(url.database).is_file()):
+                  db = Database(cfg)
+                  try:
+                      if inspect(db.engine).has_table(AppSetting.__tablename__):
+                          cfg = effective_config(db, cfg)
+                  finally:
+                      db.engine.dispose()
+          except Exception as exc:
+              raise SystemExit(f'Cannot read the VPS settings ({type(exc).__name__}). Check the private ENV_FILE and database access.') from None
+
+          problems = []
+          for sid, fmt in ((AUS, 'rss'), (VIC, 'vic_html')):
+              source = cfg.sources.get(sid)
+              if not source or source.format != fmt or source.url != URLS[sid]:
+                  problems.append(f'{sid}: update this SOURCES_JSON entry from .env.example in the private VPS file.')
+              elif not source.enabled:
+                  problems.append(f'{sid}: disabled. Check SOURCES_JSON and the database collection settings.')
+              else:
+                  print(f'PASS: {sid} enabled with the supported public URL')
+          if problems:
+              for issue in problems:
+                  print('::error::' + issue, flush=True)
+              raise SystemExit('VPS source check failed before stopping services. No settings were changed.')
+          if not cfg.daily_collection or cfg.retention_days != 10 or not cfg.electrical_ingest:
+              print('::warning::Check DAILY_COLLECTION, TENDER_RETENTION_DAYS and ELECTRICAL_INGEST_ONLY in the private VPS file.')
+          print(f'VPS settings: daily={cfg.daily_collection}, retention_days={cfg.retention_days}, electrical_only={cfg.electrical_ingest}')
+          PY
+            verify_browser "$stage/build-venv/bin/python" prepare
+          )
 
           # =============================================
           # STOP EXISTING SERVICES
@@ -488,11 +669,8 @@ jobs:
 
           "$PYTHON" -m venv .venv
 
-          .venv/bin/python -m pip install \
-            --disable-pip-version-check \
-            --no-index \
-            --find-links="$stage/wheels" \
-            -r requirements.txt
+          install_runtime .venv/bin/python
+          verify_browser .venv/bin/python installed
 
           # =============================================
           # DATABASE MIGRATION
@@ -504,7 +682,6 @@ jobs:
           export PYTHONUNBUFFERED=1
 
           # Verify the renderer on this actual VPS before changing the schema.
-          .venv/bin/python -m pip check
           .venv/bin/python - <<'PY'
           from PIL import Image
           from app.services.opportunity_image import render_png
@@ -520,6 +697,7 @@ jobs:
 
           .venv/bin/python -m app.cli init
           .venv/bin/python -m app.cli schema-status
+          .venv/bin/python -m app.cli worker --check
 
           # =============================================
           # START API AND WORKER
@@ -648,6 +826,7 @@ jobs:
               health(client)
               opportunity_contract(client)
               for path in ('/.env', '/app/config.py', '/requirements.txt',
+                           '/local_tenders.py', '/live_tenders.py', '/app/adapters/local_brave.py',
                            '/.git/config', '/.venv/pyvenv.cfg'):
                   response = client.get(path)
                   if response.status_code not in (403, 404):
@@ -710,4 +889,9 @@ jobs:
             "bash -s -- '$archive' '$GITHUB_SHA'" \
             < "$script"
 
-          echo "Deployed $GITHUB_SHA to https://tenderai.ampecportal.com" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "Deployed $GITHUB_SHA to https://tenderai.ampecportal.com"
+            echo
+            echo "Chromium rendered the offline test page and the worker schedule check completed."
+            echo "For live portal access, run this workflow on master with the check-only option selected."
+          } >> "$GITHUB_STEP_SUMMARY"

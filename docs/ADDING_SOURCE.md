@@ -1,3 +1,5 @@
+> **Current version** — [Start here](START_HERE.md) covers the five enabled websites, updated collection policy, mobile API and retention. It supersedes conflicting examples in this earlier reference.
+
 > V2 note: provider catalog and adapter interfaces remain compatible. Collection now retains all valid records; source interval and enabled state may be changed through database-backed settings. Verify permission before enabling any source; do not automate authenticated or restricted pages. See ENGINEERING_NOTES.md and UPGRADE.md.
 
 # Reusing adapters for a new verified public source

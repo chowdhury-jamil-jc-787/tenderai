@@ -28,10 +28,12 @@ def record_revision(s, row, before, kind='source_update', actor_id=None):
         s.add(revision_model(tender_id=row.id, kind=kind, changes=changed, actor_id=actor_id))
 
 
-def persist(s,cfg,source_id,run_id,records,now):
+def persist(s,cfg,source_id,run_id,records,now, *, target=None):
     # Local import avoids module cycle (collector imports persist).
     from app.services.collector import _geographic_reason, _classification
-    model = tender_model_for_source(source_id)
+    from app.services.lifecycle import release_cutoff
+    model = target or tender_model_for_source(source_id)
+    cutoff = release_cutoff(cfg, source_id, now)
     keys=list(records)
     stats={'new':0,'updated':0,'unchanged':0}
     for offset in range(0,len(keys),cfg.batch_size):
@@ -42,6 +44,11 @@ def persist(s,cfg,source_id,run_id,records,now):
         for key in batch:
             data=dict(records[key])
             prev=existing.get(key)
+            # A rolling feed must not recreate yesterday's expired rows.
+            # Existing favourites and saved overrides continue receiving updates.
+            if prev is None and cutoff and data.get('published_at') and data['published_at'] < cutoff:
+                stats['expired_skipped'] = stats.get('expired_skipped', 0) + 1
+                continue
             if prev is not None:
                 evidence = prev.location_details or {}
                 incoming = data.get('location_details') or {}

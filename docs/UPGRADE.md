@@ -1,3 +1,5 @@
+> **Current version** — [Start here](START_HERE.md) covers the five enabled websites, updated collection policy, mobile API and retention. It supersedes conflicting examples in this earlier reference.
+
 # Opportunity Alert — staged upgrade of TEC Tender API V2
 
 ## Stage 1: application, documentation and tests only
@@ -21,7 +23,7 @@ Add `Pillow>=10.4,<13` to the existing root `requirements.txt` (leave other depe
 
 ## Stage 3: local test against the shared main MySQL database
 
-Back up the main `ampecportal_tenderai` database before any migration. Rotate exposed credentials and update local `.env` and server `/home/ampecportal/.tender-api.env` in coordination with deployment. Do not copy `.env` into the public server directory or commit it. Because local and VPS apps share the database, coordinate a brief maintenance window before `init`. Stop the two existing services on WHM if running the local migration; do not start an extra local collection worker. This is a schema change to the real database even though the V2.1 code has not yet been deployed. The new table and nullable revision actor column are additive; old V2 code can still read its existing columns, but its collector may write old confirmed-only `last_count` until updated.
+Back up the main `DB_NAME from the active environment` database before any migration. Rotate exposed credentials and update local `.env` and server `/home/ampecportal/.tender-api.env` in coordination with deployment. Do not copy `.env` into the public server directory or commit it. Because local and VPS apps share the database, coordinate a brief maintenance window before `init`. Stop the two existing services on WHM if running the local migration; do not start an extra local collection worker. This is a schema change to the real database even though the V2.1 code has not yet been deployed. The new table and nullable revision actor column are additive; old V2 code can still read its existing columns, but its collector may write old confirmed-only `last_count` until updated.
 
 Local PowerShell (after backup and coordinated maintenance):
 
@@ -29,7 +31,7 @@ Local PowerShell (after backup and coordinated maintenance):
 Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
 Remove-Item Env:ENV_FILE -ErrorAction SilentlyContinue
 python -c "from app.config import settings; u=settings().database_url; print(u.drivername,u.host,u.database)"
-# Confirm mysql+pymysql and ampecportal_tenderai; no password printed.
+# Confirm mysql+pymysql and DB_NAME from the active environment; no password printed.
 python -m app.cli init
 python -m app.cli schema-status
 python run.py

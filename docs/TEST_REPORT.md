@@ -1,3 +1,14 @@
+# TenderMate backend verification
+
+The offline suite passed 93 tests. One MySQL integration test required an unavailable disposable local MySQL instance. That test includes additional combined-query assertions for CI.
+
+- Replayed saved public WA pages for 33 listings and AusTender RSS for 106 notices. The electrical screen selected two WA and three AusTender records. Two of the latter were older than the configured ten days at the time of replay.
+- Ran init twice against a fresh temporary SQLite database. Checked schema, source registration and retention preview.
+- Started Waitress and the worker locally with external collection disabled for the smoke test. Health, worker heartbeat, Swagger, OpenAPI, GET and POST combined list checks returned HTTP 200.
+- Tested source fixtures, calendar boundaries for retention, favourites, workflow edits and reset, scheduled collection, all eight CBD reference mappings, image generation and cursor paging. No production database, live provider availability or real delivery to WhatsApp was tested.
+
+## Earlier test report
+
 # Opportunity Alert stage 1 verification
 
 ## Executed in the isolated development environment

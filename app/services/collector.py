@@ -1,4 +1,4 @@
-"""Collect every valid public record; classify separately from storage."""
+"""Normalize, apply the collection policy, enrich and atomically ingest tenders."""
 from collections import Counter
 from dataclasses import replace
 from datetime import timedelta
@@ -10,12 +10,12 @@ from sqlalchemy.exc import IntegrityError
 from app.adapters.registry import adapter_for
 from app.errors import BusyError, FetchError, LeaseLost, NotFound, safe_error
 from app.models import (
-    SourceState, FetchRun, now, NTTender, NTTenderRevision,
+    SourceState, FetchRun, now, Tender, NTTender, NTTenderRevision,
     MATCH_CONFIRMED, MATCH_NEEDS_REVIEW, MATCH_REJECTED, MATCH_UNCLASSIFIED,
 )
 from app.normalization import prepare, iso, digest
 from app.services.filters import business_rejection_reason, location_rejection_reason, electrical_match
-from app.services import geo_cache
+from app.services import geo_cache, lifecycle
 from types import SimpleNamespace
 from app.services.location import LocationResolver
 from app.services.ingest import persist
@@ -59,6 +59,10 @@ def claim(db,cfg,source,scheduled=False, respect_interval=False):
             if stale and stale.status=='running':
                 stale.status,stale.error,stale.finished_at='failed','Worker lease expired; collection interrupted',t
             row.active_run_id=row.lease_until=None
+        if scheduled and cfg.daily_collection:
+            start = lifecycle.daily_start(t)
+            if t < start or (row.last_success_at and row.last_success_at >= start):
+                return None
         earliest = row.next_fetch_at
         if row.last_attempt_at is not None:
             earliest = max(earliest, row.last_attempt_at+timedelta(seconds=source.interval_seconds))
@@ -179,8 +183,7 @@ def _with_location(record, match, reason):
         )]
         valid_bounds = (all(_distance(x) for x in bounds)
                         and bounds[0] <= bounds[1] <= bounds[2])
-        verified = bool(match.get('verified') is True and valid_bounds
-                        )
+        verified = match.get('verified') is True and (valid_bounds or match.get('verified_point') is True)
         # If the resolver supplied valid representative coordinates or
         # distance bounds, retain them even for a review candidate.
         lat, lon = point.get('latitude'), point.get('longitude')
@@ -189,6 +192,13 @@ def _with_location(record, match, reason):
                     and isfinite(value) and -limit <= value <= limit)
         if not (coordinate(lat, 90) and coordinate(lon, 180)):
             lat = lon = None
+        if verified and lat is not None:
+            from app.services.opportunities import CBD
+            from app.services.location import haversine_km
+            ref = CBD.get(data.get('state'))
+            if ref:
+                match = dict(match, cbd_name=ref['name'], distance_from_cbd_km=round(
+                    haversine_km(ref['latitude'], ref['longitude'], lat, lon), 2))
         data.update(
             latitude=lat, longitude=lon,
             distance_km=bounds[1] if valid_bounds else None,
@@ -231,16 +241,25 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
     """
     deadline = time.monotonic() + cfg.fetch_budget
     client = adapter or adapter_for(source)
+    if db is not None and source.format == 'wa_html' and adapter is None:
+        from app.adapters.wa_html import saved_details
+        client.load_details = lambda ids: saved_details(db, ids)
     result = client.collect(cfg, capture=capture, validators=validators) if validators and adapter is None else client.collect(cfg, capture=capture)
     if result.not_modified:
         return {}, {'not_modified': True, 'pages': result.pages, 'warnings': result.warnings,
                     'new': 0, 'updated': 0, 'unchanged': 0}
     records, duplicates = prepare(result, source)
-    if source.id == 'nt_tenders':
+    unique_received = len(records)
+    if cfg.electrical_ingest and source.id != 'nt_tenders':
+        # Do not geocode, cache, record sample text or write unrelated notices.
+        records = {k: r for k, r in records.items()
+                   if electrical_match(r, SimpleNamespace(categories=()))}
+    if source.id == 'nt_tenders' and any(
+            r['state'] != 'NT' or r['categories'] != ['Electrical/Mechanical'] for r in records.values()):
+        raise FetchError('NT record outside category 4; refusing partial save')
+    if source.id == 'nt_tenders' and not cfg.nt_workflow:
         retained = {}
         for key, record in records.items():
-            if record['state'] != 'NT' or record['categories'] != ['Electrical/Mechanical']:
-                raise FetchError('NT record outside category 4; refusing partial save')
             record['electrical_relevant'] = True
             retained[key] = _with_location(record, None, 'manual_distance_pending')
         summary = summarize(result, records, duplicates, retained)
@@ -253,7 +272,7 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
         return retained, summary
     at = now()
     retained, candidates, rejections, samples = {}, {}, Counter(), {}
-    locations, cache_updates = {}, {}
+    cache_updates = {}
     checks = verified = 0
     radius = cfg.radius_km
     # Electrical relevance is independent of the office's preferred categories.
@@ -261,10 +280,9 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
         row['electrical_relevant'] = electrical_match(row, SimpleNamespace(categories=()))
         if business_rejection_reason(row, cfg, at) is None:
             candidates[key] = row
-    # Prioritize relevant electrical notices; other tenders are still stored.
+    # Prioritize candidates when the lookup budget is limited.
     ordered = sorted(records, key=lambda key: (not records[key]['electrical_relevant'], key not in candidates))
-    # NT distance is deliberately manual; do not call the office geocoder.
-    can_geo = source.format != 'nt_html' and bool(cfg.base_address or cfg.base_latitude is not None)
+    can_geo = bool(cfg.base_address or cfg.base_latitude is not None or cfg.electrical_ingest)
     keys = {key: geo_cache.key_for(source, cfg, records[key]) for key in ordered} if can_geo else {}
     cached = geo_cache.load(db, keys.values())
     resolver = None
@@ -279,7 +297,8 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
                     if resolver is None:
                         resolver = LocationResolver(replace(cfg, radius_km=0, fetch_budget=max(1, int(deadline-time.monotonic()))))
                         resolver.__enter__()
-                        resolver.base_coordinates()
+                        if cfg.base_address or cfg.base_latitude is not None:
+                            resolver.base_coordinates()
                     checks += 1
                     match = resolver.resolve(record)
                     if not isinstance(match, dict) or type(match.get('verified')) is not bool:
@@ -322,6 +341,11 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
         radius_km=radius or None, retained_candidates=len(retained), discarded=0,
         classification_counts={key: counts[key] for key in (MATCH_CONFIRMED, MATCH_NEEDS_REVIEW, MATCH_REJECTED, MATCH_UNCLASSIFIED)},
         not_modified=False, _validators={'url': result.validator_url, 'etag': result.etag, 'last_modified': result.last_modified})
+    if cfg.electrical_ingest:
+        rejected = unique_received - len(records)
+        summary.update(unique=unique_received, discarded=rejected, skipped_non_electrical=rejected,
+                       selected=len(retained), filtered_out=rejected,
+                       storage_table=(NTTender if source.id == 'nt_tenders' else Tender).__tablename__)
     if geo_failed:
         summary['warnings'].append('Location service unavailable; feed saved and unresolved locations will be retried.')
     return retained, summary
@@ -385,12 +409,20 @@ def collect(db,cfg,source_id,scheduled=False,adapter=None):
             meta = summary.pop('_validators', {})
             if not summary.get('not_modified'):
                 summary.update(persist(s,cfg,source_id,run_id,records,at))
+                if source_id == 'nt_tenders' and cfg.nt_workflow:
+                    # Same normalized identity, independent PKs. Combined reads exclude mirrors.
+                    summary['workflow_rows'] = persist(s, cfg, source_id, run_id, records, at, target=Tender)
+                if summary.get('expired_skipped'):
+                    summary['retained_candidates'] = len(records) - summary['expired_skipped']
+                    if cfg.electrical_ingest:
+                        summary['selected'] = summary['retained_candidates']
+                        summary['filtered_out'] += summary['expired_skipped']
                 row.last_success_run_id=run_id
                 row.last_full_fetch_at=at
                 row.feed_url=meta.get('url')
                 row.feed_etag=(meta.get('etag') or '')[:512] or None
                 row.feed_last_modified=(meta.get('last_modified') or '')[:128] or None
-                row.last_count=len(records)
+                row.last_count=len(records) - summary.get('expired_skipped', 0)
             else:
                 # A 304 is not an empty feed. Keep latest full-run membership.
                 previous = s.get(FetchRun,row.last_success_run_id) if row.last_success_run_id else None
@@ -433,6 +465,12 @@ def due_sources(db,cfg):
     if not ids:
         return []
     at=now()
+    criteria = []
+    if cfg.daily_collection:
+        start = lifecycle.daily_start(at)
+        if at < start:
+            return []
+        criteria.append(SourceState.last_success_at.is_(None) | (SourceState.last_success_at < start))
     with db.transaction() as s:
-        return list(s.scalars(select(SourceState.id).where(SourceState.id.in_(ids),SourceState.next_fetch_at<=at,
+        return list(s.scalars(select(SourceState.id).where(*criteria, SourceState.id.in_(ids),SourceState.next_fetch_at<=at,
                (SourceState.active_run_id.is_(None)) | (SourceState.lease_until<=at)).order_by(SourceState.next_fetch_at,SourceState.id)))

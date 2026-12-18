@@ -363,7 +363,7 @@ def favourite_add(id):
     db,_=context()
     with db.transaction() as s:
         # Serialize additions per user to make PUT idempotent.
-        s.scalar(select(User.id).where(User.id==actor()).with_for_update()); get_tender(s,id)
+        s.scalar(select(User.id).where(User.id==actor()).with_for_update()); get_tender(s,id,lock=True)
         if s.get(Favourite,(actor(),id)) is None: s.add(Favourite(user_id=actor(),tender_id=id))
     return response('Favourite saved')
 
@@ -415,7 +415,7 @@ def source_update(source_id):
         settings.set_source(s,cfg,source_id,data); a.audit(s,actor(),'source.settings_changed',source_id=source_id,fields=sorted(data))
     updated=settings.effective_config(db,current_app.config['TENDER_SETTINGS'])
     with db.transaction() as s:
-        return response(result=q.source_dict(updated.sources[source_id],s.get(SourceState,source_id)))
+        return response(result=q.source_dict(updated.sources[source_id],s.get(SourceState,source_id),updated))
 
 
 @bp.patch('/settings/collection')
@@ -471,3 +471,34 @@ def supplement_tender(id):
         if changes: s.add(TenderRevision(tender_id=id,kind='manual_detail',changes=changes,actor_id=actor()))
         a.audit(s,actor(),'tender.details_supplemented',tender_id=id,fields=sorted(data))
     return response(result=q.tender_detail(db,id))
+
+
+@bp.route('/tenders/combined/<int:combined_id>/favorite', methods=['PUT', 'DELETE'])
+@auth(permission='favourites.manage', user_only=True)
+def combined_favorite(combined_id):
+    """Resolve NT by source and stable identity, never by matching numeric IDs."""
+    from app.models import NTTender
+    if not 2 <= combined_id <= 9007199254740991:
+        raise ValueError('Invalid combined ID')
+    raw_id, shared = divmod(combined_id, 2)
+    db, _ = context()
+    adding = request.method == 'PUT'
+    with db.transaction() as s:
+        s.scalar(select(User.id).where(User.id == actor()).with_for_update())
+        if shared:
+            stmt = select(Tender.id).where(Tender.id == raw_id, Tender.source_id != 'nt_tenders')
+        else:
+            stmt = select(Tender.id).join(NTTender, (NTTender.identity_key == Tender.identity_key)
+                & (NTTender.source_id == Tender.source_id)).where(
+                    NTTender.id == raw_id, Tender.source_id == 'nt_tenders')
+        key = s.scalar(stmt.with_for_update())
+        if key is None:
+            raise NotFound('Tender unavailable or missing workflow identity. Run init.')
+        star = s.get(Favourite, (actor(), key))
+        if adding and star is None:
+            s.add(Favourite(user_id=actor(), tender_id=key))
+            a.audit(s, actor(), 'favourite.added', tender_id=key)
+        elif not adding and star is not None:
+            s.delete(star)
+            a.audit(s, actor(), 'favourite.removed', tender_id=key)
+    return response(result=dict(combined_id=combined_id, opportunity_id=key, personal_favorite=adding))

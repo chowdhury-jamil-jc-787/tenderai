@@ -1,3 +1,5 @@
+> **Current version** — [Start here](START_HERE.md) covers the five enabled websites, updated collection policy, mobile API and retention. It supersedes conflicting examples in this earlier reference.
+
 # Opportunity Alert — backend integration (stage 1)
 
 Based on the supplied Opportunity Alert requirements: Opening, Favourite, Closing Soon, Submitted History, and editable business information. This stage contains only `app/`, `docs/`, and `tests/`. It adds backend APIs; it does not deliver a graphical web or Android app. The frontend must use the new opportunity routes for the shared workflow.

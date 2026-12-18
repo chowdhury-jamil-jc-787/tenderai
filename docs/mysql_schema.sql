@@ -1,4 +1,4 @@
--- Fresh schema reference only. Use python -m app.cli init to migrate existing databases.
+-- Fresh schema reference only. Use python -m app.cli init for existing installations.
 
 CREATE TABLE ti_v1_audit_logs (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
@@ -10,7 +10,6 @@ CREATE TABLE ti_v1_audit_logs (
 );
 
 CREATE INDEX ix_ti_v1_audit_logs_actor_id ON ti_v1_audit_logs (actor_id);
-
 CREATE INDEX ix_ti_v1_audit_logs_created_at ON ti_v1_audit_logs (created_at);
 
 CREATE TABLE ti_v1_location_cache (
@@ -21,6 +20,55 @@ CREATE TABLE ti_v1_location_cache (
 );
 
 CREATE INDEX ix_ti_v1_location_cache_expires_at ON ti_v1_location_cache (expires_at);
+
+CREATE TABLE ti_v1_nt_tenders (
+	source_id VARCHAR(60) NOT NULL, 
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	identity_key VARCHAR(64) NOT NULL, 
+	content_hash VARCHAR(64) NOT NULL, 
+	external_id VARCHAR(512), 
+	reference_no VARCHAR(255), 
+	title VARCHAR(1024) NOT NULL, 
+	description MEDIUMTEXT NOT NULL, 
+	organisation VARCHAR(512), 
+	country VARCHAR(80) NOT NULL, 
+	state VARCHAR(12), 
+	location VARCHAR(512), 
+	latitude DOUBLE, 
+	longitude DOUBLE, 
+	distance_km DOUBLE, 
+	distance_min_km DOUBLE, 
+	distance_max_km DOUBLE, 
+	location_verified BOOL NOT NULL DEFAULT false, 
+	location_precision VARCHAR(24), 
+	location_details JSON, 
+	match_status VARCHAR(24) NOT NULL DEFAULT 'unclassified', 
+	match_reason VARCHAR(128), 
+	categories JSON NOT NULL, 
+	electrical_relevant BOOL, 
+	specification_document_count INTEGER, 
+	published_at DATETIME, 
+	closing_at DATETIME, 
+	closing_date DATE, 
+	expires_at DATETIME, 
+	closing_precision VARCHAR(24), 
+	status VARCHAR(20) NOT NULL, 
+	tender_url TEXT, 
+	documents JSON NOT NULL, 
+	raw_payload JSON NOT NULL, 
+	last_seen_run_id BIGINT NOT NULL, 
+	first_seen_at DATETIME NOT NULL, 
+	last_seen_at DATETIME NOT NULL, 
+	updated_at DATETIME NOT NULL, 
+	PRIMARY KEY (id), 
+	CONSTRAINT ck_nt_source CHECK (source_id = 'nt_tenders'), 
+	CONSTRAINT uq_nt_tender_identity UNIQUE (source_id, identity_key)
+)ENGINE=InnoDB CHARSET=utf8mb4;
+
+CREATE INDEX ix_nt_closing ON ti_v1_nt_tenders (closing_date);
+CREATE INDEX ix_nt_published ON ti_v1_nt_tenders (published_at);
+CREATE INDEX ix_nt_seen ON ti_v1_nt_tenders (source_id, last_seen_run_id);
+CREATE INDEX ix_nt_status_expiry ON ti_v1_nt_tenders (status, expires_at);
 
 CREATE TABLE ti_v1_rate_buckets (
 	`key` VARCHAR(64) NOT NULL, 
@@ -37,6 +85,7 @@ CREATE TABLE ti_v1_settings (
 	updated_at DATETIME NOT NULL, 
 	PRIMARY KEY (`key`)
 );
+
 
 CREATE TABLE ti_v1_sources (
 	id VARCHAR(60) NOT NULL, 
@@ -55,6 +104,7 @@ CREATE TABLE ti_v1_sources (
 	last_count INTEGER NOT NULL, 
 	PRIMARY KEY (id)
 );
+
 
 CREATE TABLE ti_v1_users (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
@@ -80,6 +130,7 @@ CREATE TABLE ti_v1_worker_state (
 	PRIMARY KEY (id)
 );
 
+
 CREATE TABLE ti_v1_fetch_runs (
 	id BIGINT NOT NULL AUTO_INCREMENT, 
 	source_id VARCHAR(60) NOT NULL, 
@@ -94,6 +145,19 @@ CREATE TABLE ti_v1_fetch_runs (
 
 CREATE INDEX ix_v1_runs_source_id ON ti_v1_fetch_runs (source_id, id);
 
+CREATE TABLE ti_v1_nt_tender_history (
+	id BIGINT NOT NULL AUTO_INCREMENT, 
+	tender_id BIGINT NOT NULL, 
+	kind VARCHAR(32) NOT NULL, 
+	changes JSON NOT NULL, 
+	actor_id BIGINT, 
+	created_at DATETIME NOT NULL, 
+	PRIMARY KEY (id), 
+	FOREIGN KEY(tender_id) REFERENCES ti_v1_nt_tenders (id)
+)ENGINE=InnoDB CHARSET=utf8mb4;
+
+CREATE INDEX ix_nt_revision_tender_id ON ti_v1_nt_tender_history (tender_id, id);
+
 CREATE TABLE ti_v1_password_resets (
 	token_hash VARCHAR(64) NOT NULL, 
 	user_id BIGINT NOT NULL, 
@@ -104,7 +168,6 @@ CREATE TABLE ti_v1_password_resets (
 );
 
 CREATE INDEX ix_ti_v1_password_resets_expires_at ON ti_v1_password_resets (expires_at);
-
 CREATE INDEX ix_ti_v1_password_resets_user_id ON ti_v1_password_resets (user_id);
 
 CREATE TABLE ti_v1_tenders (
@@ -152,19 +215,12 @@ CREATE TABLE ti_v1_tenders (
 );
 
 CREATE INDEX ix_v1_tender_closing ON ti_v1_tenders (closing_date);
-
 CREATE INDEX ix_v1_tender_match_id ON ti_v1_tenders (match_status, id);
-
 CREATE INDEX ix_v1_tender_reference ON ti_v1_tenders (reference_no(191));
-
 CREATE INDEX ix_v1_tender_seen ON ti_v1_tenders (source_id, last_seen_run_id);
-
 CREATE INDEX ix_v1_tender_source_id ON ti_v1_tenders (source_id, id);
-
 CREATE INDEX ix_v1_tender_state_id ON ti_v1_tenders (state, id);
-
 CREATE INDEX ix_v1_tender_status_expiry ON ti_v1_tenders (status, expires_at);
-
 CREATE INDEX ix_v2_tender_electrical_id ON ti_v1_tenders (electrical_relevant, id);
 
 CREATE TABLE ti_v1_user_sessions (
@@ -181,7 +237,6 @@ CREATE TABLE ti_v1_user_sessions (
 );
 
 CREATE INDEX ix_ti_v1_user_sessions_expires_at ON ti_v1_user_sessions (expires_at);
-
 CREATE INDEX ix_ti_v1_user_sessions_user_id ON ti_v1_user_sessions (user_id);
 
 CREATE TABLE ti_v1_favourites (
@@ -192,6 +247,7 @@ CREATE TABLE ti_v1_favourites (
 	FOREIGN KEY(user_id) REFERENCES ti_v1_users (id), 
 	FOREIGN KEY(tender_id) REFERENCES ti_v1_tenders (id)
 );
+
 
 CREATE TABLE ti_v1_opportunities (
 	tender_id BIGINT NOT NULL, 
@@ -246,3 +302,5 @@ CREATE TABLE ti_v1_tender_supplements (
 	FOREIGN KEY(tender_id) REFERENCES ti_v1_tenders (id), 
 	FOREIGN KEY(updated_by) REFERENCES ti_v1_users (id)
 );
+
+

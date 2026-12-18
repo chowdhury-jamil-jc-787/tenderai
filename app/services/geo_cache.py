@@ -8,7 +8,7 @@ from app.normalization import digest
 
 def key_for(source, cfg, record):
     # Changing the base or resolver version invalidates old measurements.
-    return digest(['nsw-project-site-v2', source.id, record['identity_key'],
+    return digest(['au-project-site-v3', source.id, record['identity_key'],
         record['title'], record['description'], record.get('location'), record.get('state'),
         cfg.base_address, cfg.base_latitude, cfg.base_longitude])
 

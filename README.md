@@ -8,6 +8,8 @@ stores available source information, supports manual corrections,
 manages shared favourites, tracks closing deadlines, records
 submissions and generates PNG images for WhatsApp sharing.
 
+**Start with [the updated setup and API guide](docs/START_HERE.md).** It includes the Windows commands, existing VPS settings, retention preview and combined endpoint examples. Keep the entire archive private.
+
 ## Technology Stack
 
 - Python 3.11+
@@ -89,11 +91,7 @@ Authenticated REST API
 Web / Android / Other authorized clients
 ```
 
-Collection and dashboard filtering are independent.
-
-All valid records are stored before applying user filters.
-Distance, state, category and electrical relevance do not
-permanently restrict collected records.
+Electrical eligibility is checked before persistence. Existing stored records are preserved until the configured retention rule applies. Dashboard filters work on stored data.
 
 ## Opportunity Alert Dashboard
 
@@ -150,8 +148,7 @@ The backend supports three primary dashboard sections.
 
 ### Discarded Archive
 
-Discarded opportunities are archived rather than permanently
-deleted. Authorized users can restore them.
+Authorized users can restore discarded opportunities until they expire under the retention rule. See the setup guide before running the worker.
 
 ## Automatic Fetching and Manual Overrides
 
@@ -363,7 +360,7 @@ Expected database:
 ```text
 Engine: mysql+pymysql
 Host: server-618351.ampectech.com
-Database: ampecportal_tenderai
+Database: DB_NAME from the active environment
 ```
 
 ## Database Migration
@@ -774,7 +771,8 @@ Current default configuration:
 | Setting | Value |
 |---|---|
 | Worker polling | 10 seconds |
-| VendorPanel collection | 3600 seconds |
+| Daily collection | 14:00 Asia/Dhaka |
+| VendorPanel minimum interval | 3600 seconds |
 | Retry delay | 300 seconds |
 | Collection lease | 900 seconds |
 | Collection budget | 180 seconds |
@@ -797,55 +795,9 @@ The source count represents all retained unique records from
 the latest complete successful collection, rather than only
 the previous office-filtered matches.
 
-## One-Minute Collection
-
-One-minute collection is technically supported.
-
-The provider's permitted minimum remains 3600 seconds until
-permission for a faster interval is confirmed.
-
-After approval, update the protected configuration:
-
-```ini
-VENDORPANEL_MIN_INTERVAL_SECONDS=60
-```
-
-Reload the application and worker through deployment.
-
-Then configure the source:
-
-```http
-PATCH /api/sources/vendorpanel
-```
-
-```json
-{
-  "interval_seconds": 60
-}
-```
-
-Actual collection timing remains subject to provider limits,
-request duration, leases and failure backoff.
-
-No additional cron job is required.
-
 ## Supported Sources
 
-VendorPanel is currently enabled.
-
-Other registered providers remain disabled until supported
-and permitted source integrations are verified:
-
-- AusTender
-- NT Tenders
-- Buying for Victoria
-- SA Tenders
-- Tenders WA
-- QTenders
-- Tasmania Tenders
-- 360 Providers
-- SL360
-- TenderLink Tamworth
+The included configuration enables VendorPanel, AusTender, NT category 4, Buying for Victoria and Tenders WA. Saved source overrides take precedence. Other registered sites are deferred. See [START_HERE](docs/START_HERE.md) for filtering and collection limits.
 
 ## Testing
 
@@ -858,7 +810,7 @@ python -m pytest -q
 Latest reported local test result:
 
 ```text
-60 passed
+93 passed
 1 skipped
 0 failed
 ```
@@ -883,7 +835,7 @@ deployment remain to be verified.
 | Component | Value |
 |---|---|
 | Domain | tenderai.ampecportal.com |
-| Database | ampecportal_tenderai |
+| Database | DB_NAME from the active environment |
 | Deployment branch | master |
 | Python | 3.11 |
 | API server | Waitress |

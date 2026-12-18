@@ -30,13 +30,13 @@ CBD = {
     'NT': {'name': 'Darwin CBD', 'latitude': -12.4634, 'longitude': 130.8456},
     'ACT': {'name': 'Canberra City Centre', 'latitude': -35.2809, 'longitude': 149.1300},
 }
-DEFAULT_OPTIONS = {'fit_with': ['Ampec', 'TEC', 'Ampec & TEC', 'Under review', 'Not suitable'],
-                   'type_of_work': [], 'source': [], 'organisation': [],
+DEFAULT_OPTIONS = {'fit_with': ['Ampec', 'TEC', 'IoT', 'Ampec & TEC', 'Under review', 'Not suitable'],
+                   'goes_with': [], 'type_of_work': [], 'source': [], 'organisation': [],
                    'state': sorted(CBD), 'assigned_person': [], 'outcome': ['Pending', 'Won', 'Lost']}
 TEXT_LIMITS = {'title': 1024, 'description': 16000, 'reference_no': 255, 'organisation': 512,
                'state': 80, 'country': 80, 'location': 512, 'source': 120,
                'type_of_work': 512, 'fit_with': 120, 'assigned_person': 120,
-               'notes': 4000, 'cbd_name': 160, 'outcome': 120, 'submission_notes': 4000}
+               'goes_with': 120, 'notes': 4000, 'cbd_name': 160, 'outcome': 120, 'submission_notes': 4000}
 FIELDS = set(TEXT_LIMITS) | {'opening_at', 'closing_at', 'status', 'tender_url',
                               'latitude', 'longitude', 'cbd_latitude', 'cbd_longitude',
                               'distance_from_cbd_km', 'assigned_user_id', 'submitted_at', 'specification_document_count'}
@@ -56,6 +56,12 @@ def initialize(db):
             s.add(AppSetting(key=SETTINGS_KEY, value={'timezone': 'Australia/Sydney', 'cbd': CBD}))
         if s.get(AppSetting, OPTIONS_KEY) is None:
             s.add(AppSetting(key=OPTIONS_KEY, value=DEFAULT_OPTIONS))
+        else:
+            existing = s.get(AppSetting, OPTIONS_KEY)
+            if 'goes_with' not in existing.value:
+                choices = dict(existing.value, goes_with=[])
+                choices['fit_with'] = list(dict.fromkeys(choices.get('fit_with', []) + ['IoT']))
+                existing.value = choices
         # Manual opportunities use the existing Tender identity space but are not a fetch source.
         if s.get(SourceState, 'manual') is None:
             s.add(SourceState(id='manual', last_success_run_id=0))
@@ -123,7 +129,7 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
     ov = op.overrides if op else {}
     opening = ov.get('opening_at', iso(t.published_at))
     closing = ov.get('closing_at', iso(t.closing_at) or iso(t.closing_date))
-    deadline = op.expiry_override if op and op.expiry_override is not None else t.expires_at
+    deadline = op.expiry_override if op and op.expiry_override is not None else (t.expires_at or t.closing_at)
     source_status = ov.get('status', t.status)
     effective_status = 'closed' if source_status in ('open', 'unknown') and deadline and deadline <= at else source_status
     values = {key: ov.get(key, getattr(t, key, None)) for key in
@@ -131,6 +137,7 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
     values['source'] = ov.get('source', source_name(t, cfg))
     values['type_of_work'] = ov.get('type_of_work', '; '.join(t.categories or []) or None)
     values['fit_with'] = ov.get('fit_with')
+    values['goes_with'] = ov.get('goes_with')
     values['assigned_person'] = ov.get('assigned_person')
     values['assigned_user_id'] = ov.get('assigned_user_id')
     values['notes'] = ov.get('notes')
@@ -172,6 +179,9 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
         manual_fields=sorted(ov), missing_fields=[k for k in REVIEW_FIELDS if values.get(k) is None])
     # Dates and distance were added above; never treat zero as missing.
     values['missing_fields'] = [k for k in REVIEW_FIELDS if values.get(k) is None or values.get(k) == '']
+    values.update(authority_council=values['organisation'], province=values['state'],
+                  is_submitted=workflow == 'submitted', is_discarded=workflow == 'discarded',
+                  is_favorite=workflow == 'favourite', favorite=workflow == 'favourite')
     if detail:
         values['submission_snapshot'] = op.submission_snapshot if op else None
         values['fetched_values'] = {'title': t.title, 'description': t.description, 'reference_no': t.reference_no,
@@ -179,6 +189,7 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
             'source': source_name(t, cfg), 'type_of_work': '; '.join(t.categories or []) or None,
             'opening_at': iso(t.published_at), 'closing_at': iso(t.closing_at) or iso(t.closing_date),
             'status': t.status, 'tender_url': t.tender_url,
+            'distance_from_cbd_km': effective(t, None, cfg, config, at=at)['distance_from_cbd_km'],
             'latitude': t.latitude, 'longitude': t.longitude, 'specification_document_count': t.specification_document_count}
         values['source_location_verified'] = t.location_verified
         values['documents_endpoint'] = f'/api/tenders/{t.id}/documents'
@@ -434,7 +445,7 @@ def transition(db, cfg, id, actor, version, workflow):
                 # Subsequent manual corrections are visible on the effective record.
                 snapshot = {key: submitted.get(key) for key in ('title','reference_no','organisation',
                     'opening_at','closing_at','source','type_of_work','state','location','cbd_name',
-                    'distance_from_cbd_km','fit_with','assigned_person','assigned_user_id','tender_url',
+                    'distance_from_cbd_km','fit_with','goes_with','assigned_person','assigned_user_id','tender_url',
                     'submitted_at','submitted_by','outcome','specification_document_count')}
                 snapshot['recorded_at'] = iso(op.submitted_at)
                 op.submission_snapshot = snapshot
@@ -447,7 +458,7 @@ def transition(db, cfg, id, actor, version, workflow):
 
 def dashboard(db, cfg, args, *, at=None):
     at = at or now()
-    allowed = {'tab','period','days','limit','cursor','q','state','source','type_of_work','fit_with','assigned_person',
+    allowed = {'tab','period','days','limit','cursor','q','state','source','type_of_work','fit_with','goes_with','assigned_person',
                'status','max_distance_km','include_unknown_distance','current_only','opening_from','opening_to','shortlisted_only',
                'sort','radius_enabled','electrical_only'}
     if set(args) - allowed:
@@ -487,7 +498,7 @@ def dashboard(db, cfg, args, *, at=None):
     status = args.get('status','all')
     if status not in q.STATUSES | {'all'}:
         raise ValueError('Invalid status filter')
-    text_filters = {k:text_value(args[k],k,512).casefold() for k in ('q','state','source','type_of_work','fit_with','assigned_person') if args.get(k)}
+    text_filters = {k:text_value(args[k],k,512).casefold() for k in ('q','state','source','type_of_work','fit_with','goes_with','assigned_person') if args.get(k)}
     with db.transaction() as s:
         config = settings(s).value; zone = ZoneInfo(config['timezone'])
         today = at.replace(tzinfo=timezone.utc).astimezone(zone).date()
@@ -523,7 +534,7 @@ def dashboard(db, cfg, args, *, at=None):
         def matches(item):
             for key,val in text_filters.items():
                 if key=='q':
-                    hay=' '.join(str(item.get(k) or '') for k in ('title','description','reference_no','organisation','location','type_of_work')).casefold()
+                    hay=' '.join(str(item.get(k) or '') for k in ('title','description','reference_no','organisation','location','type_of_work','goes_with','fit_with','assigned_person')).casefold()
                     if val not in hay: return False
                 elif key=='type_of_work':
                     if val not in str(item.get(key) or '').casefold(): return False

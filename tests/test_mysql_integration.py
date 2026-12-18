@@ -60,6 +60,11 @@ def test_mysql_additive_upgrade_and_auth(cfg):
         assert o.dashboard(db,cfg,{'tab':'favourite','q':'Verified manual project'})['count']==1
         assert o.dashboard(db,cfg,{'tab':'closing_soon','period':'above','limit':'1'})['count']==1
         assert collector.collect(db,cfg,'vendorpanel',adapter=Feed([raw(title='Electrical amendment')]))['status']=='succeeded'
+        from app.services.paged_tender_queries import mobile_page
+        filtered = {'tab':'favorite','q':'Verified manual','fit_with':'TEC'}
+        assert mobile_page(db,cfg,filtered,user_id=editor)['results'][0]['opportunity_id']==saved
+        summary = mobile_page(db,cfg,dict(filtered,summary_only=True),user_id=editor)
+        assert summary['tab_counts']['favorite']==summary['source_counts']['vendorpanel']==1
         assert o.details(db,cfg,saved)['title']=='Verified manual project'
         assert o.details(db,cfg,saved)['fetched_values']['title']=='Electrical amendment'
         assert db.schema_status()['expected_tables']==18

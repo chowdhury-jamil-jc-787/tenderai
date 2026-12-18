@@ -71,7 +71,7 @@ def render_png(record, zone='Australia/Sydney'):
                f'{seconds//86400}d {(seconds%86400)//3600}h {(seconds%3600)//60}m remaining')
     distance=record.get('distance_from_cbd_km')
     dist='Not verified' if distance is None else f'{distance:g} km ({"manual" if record.get("cbd_distance_origin")=="manual" else "straight-line"})'
-    pairs=[('FIT WITH / GOES WITH',display(record.get('fit_with'))),('TIME LEFT',remaining),
+    pairs=[('FIT WITH',display(record.get('fit_with'))),('GOES WITH',display(record.get('goes_with'))),('TIME LEFT',remaining),
            ('OPENING',date_text(record.get('opening_at'))),('CLOSING',date_text(record.get('closing_at'))),
            ('TYPE OF WORK',display(record.get('type_of_work'))),('SOURCE',display(record.get('source'))),
            ('AUTHORITY / COUNCIL',display(record.get('organisation'))),('PROVINCE / STATE',display(record.get('state'))),

@@ -92,7 +92,7 @@ def tender_dict(row, current, detail=False, *, at=None):
         data.update(documents=row.documents,
                     normalization=row.raw_payload.get('normalization', {}),
                     location_details=row.location_details,
-                    detail_source='public_html' if row.source_id == 'nt_tenders' else 'structured_feed',
+                    detail_source='public_html' if row.source_id in ('nt_tenders','vic_tenders','wa_tenders') else 'structured_feed',
                     detail_status='feed_only',
                     specification_documents_available=len(row.documents or []),
                     specification_documents_missing=(max(0, row.specification_document_count-len(row.documents or []))
@@ -108,12 +108,13 @@ def run_dict(row):
             'error': row.error, 'result': row.result}
 
 
-def source_dict(source, row):
+def source_dict(source, row, cfg=None):
     return {'id': source.id, 'name': source.name, 'format': source.format,
             'enabled': source.enabled, 'website': source.website,
+            'daily_at': '14:00 Asia/Dhaka' if cfg and cfg.daily_collection and source.enabled else None,
             'endpoint': source.url or None, 'attribution': source.attribution or None,
             'interval_seconds': source.interval_seconds,
-            'availability': ('public_html_endpoint_configured' if source.format == 'nt_html' else 'structured_endpoint_identified' if source.format != 'deferred'
+            'availability': ('public_html_endpoint_configured' if source.format.endswith('_html') else 'structured_endpoint_identified' if source.format != 'deferred'
                              else 'deferred_no_verified_api'),
             'last_success_at': iso(row.last_success_at) if row else None,
             'last_attempt_at': iso(row.last_attempt_at) if row else None,
@@ -129,7 +130,7 @@ def source_dict(source, row):
 def list_sources(db, cfg):
     with db.transaction() as s:
         states = {r.id: r for r in s.scalars(select(SourceState))}
-        return [source_dict(source, states.get(source.id)) for source in cfg.sources.values()]
+        return [source_dict(source, states.get(source.id), cfg) for source in cfg.sources.values()]
 
 
 def validate_date(value, name):

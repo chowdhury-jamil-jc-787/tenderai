@@ -168,7 +168,7 @@ def schemas():
                    'status': string(enum=['succeeded', 'failed', 'busy']),
                    'result': {**collection, 'nullable': True}, 'error': nullable_text},
                   ('source_id', 'status'))
-    source = obj({'id': string(), 'name': string(), 'format': string(enum=['rss', 'json', 'nt_html', 'deferred']),
+    source = obj({'id': string(), 'name': string(), 'format': string(enum=['rss', 'json', 'nt_html', 'wa_html', 'vic_html', 'deferred']),
                   'enabled': boolean(), 'website': string(), 'endpoint': nullable_text,
                   'attribution': nullable_text, 'interval_seconds': integer(minimum=60),
                   'availability': string(enum=['structured_endpoint_identified', 'public_html_endpoint_configured', 'deferred_no_verified_api']),
@@ -324,8 +324,8 @@ def build_spec(script_root=''):
             param('source_id', example='vendorpanel'),
             param('q', maxLength=200),
         ], schema='CombinedTenderPage', description=(
-            'Reads the dedicated NT table and the shared tender table without '
-            'collection, geographic or electrical restrictions. Includes all '
+            'Reads NT and shared tenders using the configured electrical policy. '
+            'Includes all '
             'statuses. Counts by source are supplied on the first page. '
             'Each id remains the original table ID; combined_id is globally '
             'unique across the two tables.'))}
@@ -379,5 +379,21 @@ def build_spec(script_root=''):
         'example': {'limit': 50, 'tab': 'opening', 'source_id': 'all'},
     }}}
     path['post'] = operation
+    fields = schemas['CombinedTender']['allOf'][1]['properties']
+    for key in ('opening_at','type_of_work','source','source_name','authority_council','province','goes_with',
+                'assigned_person','fit_with','workflow','favorite_url','share_url','cbd_name',
+                'cbd_distance_origin','deadline_at'):
+        fields[key] = string(nullable=True)
+    fields.update(opportunity_id=integer(nullable=True), version=integer(), time_left_seconds=integer(nullable=True),
+                  distance_from_cbd_km=number(nullable=True), is_favorite=boolean(), team_favorite=boolean(),
+                  personal_favorite=boolean(), is_submitted=boolean(), is_discarded=boolean())
+    choices = array(obj({'source_id': string(), 'name': string(), 'count': integer()}))
+    for schema in ('CombinedTenderPage','MobileTenderPage','MobileTenderSummary'):
+        schemas[schema]['properties'].update(sources=choices, open_source_counts=count_map(),source_counts=count_map())
+    extras = ('state','fit_with','goes_with','assigned_person','type_of_work')
+    schemas['MobileTenderPageRequest']['properties'].update({k: string() for k in extras},
+                                                          closing_days=integer(minimum=1, maximum=365))
+    path['get']['parameters'].extend([param(k) for k in (*extras,'tab','published_date','published_from','published_to')])
+    path['get']['parameters'].extend([param('summary_only','boolean'),param('closing_days','integer',minimum=1,maximum=365)])
     return spec
 

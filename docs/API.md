@@ -1,3 +1,5 @@
+> **Current version** — [Start here](START_HERE.md) covers the five enabled websites, updated collection policy, mobile API and retention. It supersedes conflicting examples in this earlier reference.
+
 # TEC Tender API V2 integration contract
 
 **Opportunity Alert extension:** see [OPPORTUNITY_API.md](OPPORTUNITY_API.md) for the 11 new REST operations (shared dashboard, edits, workflow, options, CBD, history, PNG). Legacy routes below retain their original contracts. The generated `openapi.json` documents all 60 operations.
