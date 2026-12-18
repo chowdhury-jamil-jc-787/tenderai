@@ -577,6 +577,28 @@ class Settings:
 
             sources[spec.id] = spec
 
+        # Older TenderMate deployments either omitted Victoria from the
+        # AusTender catalogue or carried a disabled, endpoint-free placeholder.
+        # Resolve that legacy state in memory. Keep configured sources (even
+        # when disabled) and let the database apply its usual overrides.
+        vic = sources.get('vic_tenders')
+        if ((vic is None and 'austender' in sources) or
+                (vic is not None and vic.format == 'deferred' and not vic.url)):
+            from app.adapters.vic_html import BASE, HOST, SEARCH_URL, TIMEZONE
+
+            sources['vic_tenders'] = Source.parse({
+                'id': 'vic_tenders',
+                'name': vic.name if vic else 'Buying for Victoria',
+                'website': BASE + '/',
+                'format': 'vic_html',
+                'url': SEARCH_URL,
+                'allowed_hosts': [HOST],
+                'timezone': TIMEZONE,
+                'default_status': 'open',
+                'interval_seconds': vic.interval_seconds if vic else 3600,
+                'enabled': True,
+            })
+
         # -------------------------------------------------
         # Collection execution limits
         # -------------------------------------------------
