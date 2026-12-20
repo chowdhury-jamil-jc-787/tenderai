@@ -291,10 +291,16 @@ def parser():
     job.add_argument('id',type=int)
     user=sub.add_parser('create-user',help='Create an internal user; password is entered privately')
     user.add_argument('--email',required=True)
+    user.add_argument('--username',help='Optional username for username login')
     user.add_argument('--name',required=True)
     user.add_argument('--role',choices=tuple(accounts.ROLES),default='super_admin')
+    username=sub.add_parser('set-username',help='Assign or change an existing user username by email')
+    username.add_argument('--email',required=True,help='Existing account email')
+    username.add_argument('--username',required=True,help='New unique username')
     reset=sub.add_parser('reset-user-password',help='Offline administrator password recovery')
-    reset.add_argument('--email',required=True)
+    reset_identity=reset.add_mutually_exclusive_group(required=True)
+    reset_identity.add_argument('--email',help='Registered email address')
+    reset_identity.add_argument('--username',help='Registered username')
     source=sub.add_parser('configure-source',help='Change interval/enable without restarting the worker')
     source.add_argument('source_id')
     source.add_argument('--interval',type=int)
@@ -356,6 +362,20 @@ def main():
             return int(result['schema']!='ready')
         elif args.command=='sync-sources':
             print(f'Synced {collector.sync_sources(db,cfg)} sources.',flush=True)
+        elif args.command=='set-username':
+            from sqlalchemy import select
+            from app.models_v2 import User, email_identity
+            email=accounts.email_value(args.email)
+            with db.transaction() as s:
+                user=s.scalar(select(User).where(User.email_hash==email_identity(email)).with_for_update())
+                if user is None:
+                    raise ValueError('User not found')
+                previous_username=user.username
+                accounts.change_username(s,user,args.username)
+                if user.username != previous_username:
+                    accounts.audit(s,None,'user.offline_username_changed',user_id=user.id)
+                result=accounts.user_dict(user)
+            print_json(result)
         elif args.command in ('create-user','reset-user-password'):
             import getpass
             from sqlalchemy import select
@@ -366,9 +386,19 @@ def main():
             accounts.password_value(password)
             with db.transaction() as s:
                 if args.command=='create-user':
-                    result=accounts.new_user(s,args.email,args.name,password,args.role)
+                    result=accounts.new_user(s,args.email,args.name,password,args.role,
+                                             username=args.username)
                 else:
-                    user=s.scalar(select(User).where(User.email_hash==email_identity(accounts.email_value(args.email))).with_for_update())
+                    if args.email is not None:
+                        user=s.scalar(select(User).where(
+                            User.email_hash==email_identity(accounts.email_value(args.email))).with_for_update())
+                    else:
+                        username=accounts.username_value(args.username)
+                        matches=list(s.scalars(select(User).where(accounts._username_matches(username))
+                                               .order_by(User.id).limit(2).with_for_update()))
+                        if len(matches)>1:
+                            raise ValueError('Username is ambiguous; use the registered email')
+                        user=matches[0] if matches and accounts._same_username(matches[0].username,username) else None
                     if user is None: raise ValueError('User not found')
                     user.password_hash=accounts.PH.hash(password)
                     accounts.revoke_all(s,user.id)
@@ -488,6 +518,9 @@ def main():
     except KeyboardInterrupt:
         log.info('Stopped; an interrupted collection can recover after its lease expires')
         return 130
+    except accounts.AccountError as exc:
+        print(f'Account error: {exc}',flush=True)
+        return 1
     except ValueError as exc:
         print(f'Configuration or input error: {exc}',flush=True)
         return 1

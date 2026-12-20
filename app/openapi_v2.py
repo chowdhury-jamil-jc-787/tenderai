@@ -6,7 +6,7 @@ from app.services.accounts import ROLES, PERMISSIONS
 def extend_spec(spec):
     spec['info'] = {'title':'TEC Tender API V2','version':'2.0.0',
         'description':'Collect permitted structured feed records into MySQL. Filter dynamically; GET endpoints never call upstream. '
-            'For human users, POST /api/auth/login then Authorize using UserToken and the returned access_token (without Bearer). '
+            'For human users, POST /api/auth/login with username or email and password, then Authorize using UserToken and the returned access_token (without Bearer). '
             'Legacy integration keys are optional. Public feeds may omit project sites and documents; no authenticated scraping. '
             'Classification is a collection-time snapshot; dynamic query filters are independent.'}
     schemas=spec['components']['schemas']
@@ -24,11 +24,25 @@ def extend_spec(spec):
     id_schema=integer(format='int64',minimum=1)
     role=string(enum=list(ROLES))
     email=string(format='email',maxLength=254)
+    username=string(minLength=1,maxLength=120,pattern=r'^[A-Za-z0-9_.-]+$',example='jamil',
+        description='Case-insensitive username. Letters, digits, dots, underscores and hyphens. Existing database length limits apply.')
+    optional_username=dict(username,nullable=True,
+        description='Optional for accounts where the database permits NULL. Use null for email-only login.')
+    login_request=dict(obj({
+        'email':string(maxLength=254,example='user@example.com',
+            description='Registered email. Older clients may also send a username in this field.'),
+        'username':username,
+        'password':string(format='password',writeOnly=True,maxLength=128),
+    },('password',)),additionalProperties=False,
+        oneOf=[{'required':['email']},{'required':['username']}],
+        description='Provide the password and exactly one of email or username.')
     password=string(format='password',minLength=15,maxLength=128,writeOnly=True)
     token=string(minLength=20,maxLength=128,writeOnly=True)
-    user=obj({'id':id_schema,'email':email,'name':string(),'role':role,'active':boolean(),
+    user=obj({'id':id_schema,'email':email,
+        'username':string(nullable=True,description='Stored username, or null for an email-only account.'),
+        'name':string(),'role':role,'active':boolean(),
         'permissions':array(string(enum=PERMISSIONS)),'created_at':timestamp(False),'updated_at':timestamp(False)},
-        ('id','email','name','role','active','permissions'))
+        ('id','email','username','name','role','active','permissions'))
     doc=obj({'url':string(format='uri'),'name':string(),'content_type':string(),'kind':string(),'origin':string()},('url',))
     supplement=obj({'project_scope':string(maxLength=16000),'contact':string(maxLength=16000),
         'submission_requirements':string(maxLength=16000),'notes':string(maxLength=16000),
@@ -39,15 +53,17 @@ def extend_spec(spec):
     source_props={'enabled':boolean(),'interval_seconds':integer(minimum=60,maximum=86400)}
     schemas.update({
         'User':user,'UserPage':page_schema('User'),'UserResponse':envelope(result=ref('User')),
-        'LoginRequest':obj({'email':email,'password':string(format='password',writeOnly=True,maxLength=128)},('email','password')),
+        'LoginRequest':login_request,
         'RefreshRequest':obj({'refresh_token':token},('refresh_token',)),
         'EmailRequest':obj({'email':email},('email',)),
         'PasswordChange':obj({'current_password':string(format='password',writeOnly=True,maxLength=128),'new_password':password},('current_password','new_password')),
         'PasswordResetRequest':obj({'token':token,'new_password':password},('token','new_password')),
         'TokenResponse':envelope(result=obj({'access_token':string(),'refresh_token':string(),'token_type':string(example='Bearer'),
             'expires_in':integer(example=900),'session_expires_at':timestamp(False),'user':ref('User')})),
-        'CreateUser':obj({'email':email,'name':string(minLength=1,maxLength=120),'password':password,'role':role},('email','name','password')),
-        'UpdateUser':obj({'name':string(minLength=1,maxLength=120),'role':role,'active':boolean()}),
+        'CreateUser':dict(obj({'email':email,'username':optional_username,'name':string(minLength=1,maxLength=120),
+            'password':password,'role':role},('email','name','password')),additionalProperties=False),
+        'UpdateUser':dict(obj({'name':string(minLength=1,maxLength=120),'username':optional_username,
+            'role':role,'active':boolean()}),additionalProperties=False,minProperties=1),
         'ResetIssued':envelope(result=obj({'token':string(),'expires_in':integer(example=1200)})),
         'RolesResponse':envelope(count=integer(),results=array(obj({'name':role,'permissions':array(string(enum=PERMISSIONS))}))),
         'PermissionsResponse':envelope(count=integer(),results=array(string(enum=PERMISSIONS))),
@@ -128,17 +144,32 @@ def extend_spec(spec):
             op['responses'][str(status)]=op['responses'].pop('200')
         op['responses']['429']={'description':'Too many requests','content':{'application/json':{'schema':ref('Envelope')}}}
         paths.setdefault(path,{})[method]=op
-    add('/api/auth/login','post','Sign in','Authentication',schema='TokenResponse',request='LoginRequest',public=True)
+    add('/api/auth/login','post','Sign in with username or email','Authentication',
+        schema='TokenResponse',request='LoginRequest',public=True,
+        description='Provide exactly one login identity and the existing password. Both login methods share account rate limits.')
+    paths['/api/auth/login']['post']['requestBody']['content']['application/json']['examples']={
+        'username_login':{'summary':'Username and password',
+            'value':{'username':'jamil','password':'example-password'}},
+        'email_login':{'summary':'Email and password',
+            'value':{'email':'user@example.com','password':'example-password'}},
+    }
     add('/api/auth/refresh','post','Rotate access and refresh tokens','Authentication',schema='TokenResponse',request='RefreshRequest',public=True,description='Serialize refresh requests. Reuse of a consumed token revokes the session.')
     add('/api/auth/me','get','Current user','Authentication',schema='UserResponse',permission='profile.manage')
     add('/api/auth/logout','post','Revoke current session','Authentication',permission='profile.manage')
     add('/api/auth/change-password','post','Change password and revoke sessions','Authentication',request='PasswordChange',permission='profile.manage')
     add('/api/auth/forgot-password','post','Request password recovery','Authentication',request='EmailRequest',public=True,status=202,description='Optional SMTP sends reset token; otherwise administrator request is logged. No account existence is disclosed.')
     add('/api/auth/reset-password','post','Redeem one-time reset token','Authentication',request='PasswordResetRequest',public=True)
-    add('/api/users','get','List users','Users',schema='UserPage',parameters=page+[param('q',maxLength=200)],permission='users.manage')
-    add('/api/users','post','Create internal user','Users',schema='UserResponse',request='CreateUser',permission='users.manage',status=201)
+    add('/api/users','get','List users','Users',schema='UserPage',
+        parameters=page+[param('q',maxLength=200,description='Search name, username or email.')],permission='users.manage')
+    add('/api/users','post','Create internal user','Users',schema='UserResponse',
+        request='CreateUser',permission='users.manage',status=201,
+        description='Register an email and password, with a unique username for username login.')
+    paths['/api/users']['post']['responses']['409']['description']='Email or username conflict'
     add('/api/users/{id}','get','User details','Users',schema='UserResponse',parameters=id_param,permission='users.manage')
-    add('/api/users/{id}','patch','Update user role, name or activation','Users',schema='UserResponse',request='UpdateUser',parameters=id_param,permission='users.manage')
+    add('/api/users/{id}','patch','Update username, name, role or activation','Users',
+        schema='UserResponse',request='UpdateUser',parameters=id_param,permission='users.manage',
+        description='A new username changes the login identity. Existing account ID and password stay the same.')
+    paths['/api/users/{id}']['patch']['responses']['409']['description']='Username or user modification conflict'
     add('/api/users/{id}/reset-password','post','Issue reset token once','Users',schema='ResetIssued',parameters=id_param,permission='users.manage')
     add('/api/roles','get','List built-in roles','Users',schema='RolesResponse',permission='users.manage')
     add('/api/permissions','get','List permission catalog','Users',schema='PermissionsResponse',permission='users.manage')

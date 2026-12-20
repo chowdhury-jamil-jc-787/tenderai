@@ -48,9 +48,12 @@ def get_tender(s, id, lock=False):
 
 @bp.post('/auth/login')
 def login():
-    data = body('email','password',required=('email','password'))
+    data = body('email','username','password',required=('password',))
+    if ('email' in data) == ('username' in data):
+        raise ValueError('Supply one username or email')
     db = current_app.extensions['tender_db']
-    return response(result=a.login(db, data['email'], data['password']))
+    return response(result=a.login(db, email=data.get('email'),
+                                   username=data.get('username'), password=data['password']))
 
 
 @bp.post('/auth/refresh')
@@ -137,7 +140,10 @@ def users():
         if cursor: stmt=stmt.where(User.id<cursor)
         term=request.args.get('q','').strip()
         if len(term)>200: raise ValueError('q too long')
-        if term: stmt=stmt.where(or_(User.name.icontains(term,autoescape=True),User.email.icontains(term,autoescape=True)))
+        if term:
+            stmt=stmt.where(or_(User.name.icontains(term,autoescape=True),
+                                User.email.icontains(term,autoescape=True),
+                                User.username.icontains(term,autoescape=True)))
         rows=list(s.scalars(stmt.order_by(User.id.desc()).limit(limit+1)))
         more=len(rows)>limit; rows=rows[:limit]
         return response(count=len(rows),has_more=more,next_cursor=rows[-1].id if more else None,results=[a.user_dict(x) for x in rows])
@@ -146,13 +152,15 @@ def users():
 @bp.post('/users')
 @auth(permission='users.manage', user_only=True)
 def create_user():
-    data=body('email','name','password','role',required=('email','name','password'))
+    data=body('email','username','name','password','role',required=('email','name','password'))
     role=data.get('role','viewer')
     if g.principal['role']!='super_admin' and role not in ('viewer','estimator'):
         return response('Only a super administrator may create administrators',403)
     db,_=context()
     with db.transaction() as s:
-        return response('User created',201,result=a.new_user(s,data['email'],data['name'],data['password'],role,actor()))
+        return response('User created',201,result=a.new_user(
+            s,data['email'],data['name'],data['password'],role,actor(),
+            username=data.get('username')))
 
 
 @bp.get('/users/<int:id>')
@@ -168,7 +176,7 @@ def user_details(id):
 @bp.patch('/users/<int:id>')
 @auth(permission='users.manage', user_only=True)
 def update_user(id):
-    data=body('name','role','active')
+    data=body('name','username','role','active')
     if not data: raise ValueError('No changes provided')
     db,_=context()
     with db.transaction() as s:
@@ -187,11 +195,17 @@ def update_user(id):
             name=data['name']
             if not isinstance(name,str) or not 1<=len(name.strip())<=120: raise ValueError('Invalid name')
             user.name=name.strip()
+        username_changed = False
+        if 'username' in data:
+            previous_username = user.username
+            a.change_username(s,user,data['username'])
+            username_changed = user.username != previous_username
         if user.role!=role or user.active!=active:
             a.revoke_all(s,id)
         user.role,user.active=role,active
         user.updated_at=now()
-        a.audit(s,actor(),'user.updated',user_id=id,role=role,active=active)
+        a.audit(s,actor(),'user.updated',user_id=id,role=role,active=active,
+                username_changed=username_changed)
         return response(result=a.user_dict(user))
 
 

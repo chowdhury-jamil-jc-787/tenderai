@@ -3,7 +3,7 @@
 import logging
 from contextlib import contextmanager
 
-from sqlalchemy import create_engine, inspect, select, update, func
+from sqlalchemy import create_engine, inspect, select, update, func, String
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from sqlalchemy.exc import DBAPIError
 from app.errors import safe_error
@@ -40,6 +40,7 @@ MATCH_COLUMNS = (
 )
 
 MATCH_INDEX = 'ix_v1_tender_match_id'
+USERNAME_INDEX = 'uq_v2_user_username'
 
 
 # =========================================================
@@ -397,6 +398,89 @@ class Database:
                 BEGIN SELECT RAISE(ABORT, 'email_hash required'); END""")
         log.info('User identity schema ready')
 
+    @staticmethod
+    def _username_key_present(inspector, table_name):
+        """Recognize the existing unique key regardless of its name.
+
+        A partial index could leave some usernames unconstrained. A unique
+        key over several columns is insufficient for username identity.
+        """
+        indexes = inspector.get_indexes(table_name)
+        partial = set()
+        for item in indexes:
+            options = item.get('dialect_options') or {}
+            is_partial = any(
+                key.endswith('_where') and value is not None
+                for key, value in options.items()
+            )
+            if is_partial:
+                partial.add(item.get('name'))
+            elif item.get('unique') and item.get('column_names') == ['username']:
+                return True
+
+        # SQLite and some other dialects report inline UNIQUE constraints
+        # separately. Reuse them without creating another index.
+        return any(
+            item.get('column_names') == ['username']
+            and item.get('name') not in partial
+            and item.get('duplicates_index') not in partial
+            for item in inspector.get_unique_constraints(table_name)
+        )
+
+    @staticmethod
+    def _migrate_user_username(connection, table):
+        """Reuse existing usernames and ensure unambiguous account identity.
+
+        Older project copies can lack the column even when production has it.
+        Only add a column when absent. Never rewrite the existing column
+        definition, passwords, user IDs, names, emails or username values.
+        """
+        Database._add_missing_columns(connection, table, ('username',), 'User username')
+        inspector = inspect(connection)
+        column = next(c for c in inspector.get_columns(table.name)
+                      if c['name'] == 'username')
+        if not isinstance(column['type'], String):
+            raise ValueError('Existing username column must be a text type; review the user schema')
+
+        # Check identity using the same case-insensitive comparison as login.
+        # Do not select or log the conflicting names or account details.
+        duplicate = connection.execute(
+            select(func.count()).select_from(table)
+            .where(table.c.username.is_not(None))
+            .group_by(func.lower(table.c.username))
+            .having(func.count() > 1).limit(1)
+        ).first()
+        if duplicate is not None:
+            raise ValueError('Duplicate case-insensitive usernames; resolve conflicts before init')
+
+        if not Database._username_key_present(inspector, table.name):
+            used_names = {item.get('name') for item in inspector.get_indexes(table.name)}
+            used_names.update(item.get('name') for item in inspector.get_unique_constraints(table.name))
+            if USERNAME_INDEX in used_names:
+                raise ValueError('Existing username index has an unexpected definition; review the user schema')
+            preparer = connection.dialect.identifier_preparer
+            table_sql = preparer.format_table(table)
+            index_sql = preparer.quote(USERNAME_INDEX)
+            column_sql = preparer.quote('username')
+            try:
+                connection.exec_driver_sql(
+                    f'CREATE UNIQUE INDEX {index_sql} ON {table_sql} ({column_sql})'
+                )
+            except DBAPIError as exc:
+                raise ValueError(f'Unable to create username unique index: {safe_error(exc)}') from None
+
+        if not Database._username_key_present(inspect(connection), table.name):
+            raise ValueError('Username unique key missing after init')
+
+        # Existing column definitions are operator-owned. Report potential
+        # limits without narrowing, rebuilding or overwriting them.
+        length = getattr(column['type'], 'length', None)
+        if length is not None and length < table.c.username.type.length:
+            log.warning('Existing username column length is %d; user management must respect it', length)
+        if not column.get('nullable', True):
+            log.info('Existing username column requires a value for new accounts')
+        log.info('User username schema ready')
+
     def schema_status(self):
         """Read-only report; safe even after a partial initialization."""
         from app import models, models_v2  # register all required tables
@@ -405,12 +489,15 @@ class Database:
             inspector = inspect(connection)
             missing_tables, missing_columns, missing_indexes = [], {}, {}
             present = []
+            username_column = {'present': False, 'max_length': None,
+                               'nullable': None, 'unique': False}
             for table in Base.metadata.sorted_tables:
                 if not inspector.has_table(table.name):
                     missing_tables.append(table.name)
                     continue
                 present.append(table.name)
-                actual = {column['name'] for column in inspector.get_columns(table.name)}
+                actual_columns = {column['name']: column for column in inspector.get_columns(table.name)}
+                actual = set(actual_columns)
                 missing = sorted(set(table.c.keys()) - actual)
                 if missing:
                     missing_columns[table.name] = missing
@@ -420,6 +507,16 @@ class Database:
                     found = indexes.get(index.name)
                     if not found or found.get('column_names') != list(index.columns.keys()) or bool(found.get('unique')) != bool(index.unique):
                         invalid.append(index.name)
+                if table is models_v2.User.__table__ and 'username' in actual_columns:
+                    column = actual_columns['username']
+                    username_column = {
+                        'present': True,
+                        'max_length': getattr(column['type'], 'length', None),
+                        'nullable': column.get('nullable'),
+                        'unique': self._username_key_present(inspector, table.name),
+                    }
+                    if not username_column['unique']:
+                        invalid.append(USERNAME_INDEX)
                 if invalid:
                     missing_indexes[table.name] = sorted(invalid)
             ready = not (missing_tables or missing_columns or missing_indexes)
@@ -431,6 +528,7 @@ class Database:
                 'missing_tables': sorted(missing_tables),
                 'missing_columns': missing_columns,
                 'missing_or_invalid_indexes': missing_indexes,
+                'username_column': username_column,
             }
 
     # =====================================================
@@ -503,6 +601,7 @@ class Database:
                     except DBAPIError as exc:
                         raise ValueError(f'Unable to create {model_table.name}: {safe_error(exc)}') from None
             self._migrate_user_email_hash(connection, models_v2.User.__table__)
+            self._migrate_user_username(connection, models_v2.User.__table__)
             self._add_missing_columns(connection, models_v2.TenderRevision.__table__, ('actor_id',), 'Opportunity revision')
 
             # Preserve existing geographical migration.

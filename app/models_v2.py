@@ -18,7 +18,12 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(254), nullable=False)
     # 64 characters (at most 256 bytes under utf8mb4) fit old InnoDB limits.
     email_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    __table_args__ = (Index('uq_v2_user_email_hash', 'email_hash', unique=True),)
+    # Map the existing username column. Legacy email-only accounts may have NULL.
+    username: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    __table_args__ = (
+        Index('uq_v2_user_email_hash', 'email_hash', unique=True),
+        UniqueConstraint('username', name='uq_v2_user_username'),
+    )
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(512), nullable=False)
     role: Mapped[str] = mapped_column(String(32), nullable=False)

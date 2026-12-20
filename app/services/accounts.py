@@ -46,6 +46,51 @@ def email_value(value):
     return value
 
 
+def username_value(value):
+    """Canonical form for usernames; keep email addresses a separate identity."""
+    if not isinstance(value, str) or len(value) > 120:
+        raise ValueError('Invalid username')
+    value = value.strip()
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,120}', value):
+        raise ValueError('Username must contain 1 to 120 letters, numbers, dots, underscores or hyphens')
+    return value.lower()
+
+
+def _username_matches(username):
+    # Case-insensitive even on case-sensitive SQLite/MySQL installations.
+    return func.lower(User.username) == username
+
+
+def _same_username(stored, username):
+    # A MySQL collation may consider additional characters equivalent.
+    # Refuse such matches, even if the SQL predicate returned them.
+    return isinstance(stored, str) and stored.isascii() and stored.lower() == username
+
+
+def _available_username(s, username, exclude_id=None):
+    if username is None:
+        return
+    query = select(User.id).where(_username_matches(username))
+    if exclude_id is not None:
+        query = query.where(User.id != exclude_id)
+    if s.scalar(query.limit(1)) is not None:
+        raise AccountError('Username already registered', 409)
+
+
+def change_username(s, user, username):
+    """Admin-managed identity change; None keeps email-only login available."""
+    username = username_value(username) if username is not None else None
+    if user.username == username:
+        return
+    _available_username(s, username, exclude_id=user.id)
+    user.username = username
+    user.updated_at = now()
+    try:
+        s.flush()
+    except IntegrityError:
+        raise AccountError('Username unavailable', 409) from None
+
+
 def password_value(value):
     if not isinstance(value, str) or not 15 <= len(value) <= 128:
         raise ValueError('Password must contain 15 to 128 characters')
@@ -60,7 +105,7 @@ def verify(stored, password):
 
 
 def user_dict(user):
-    return {'id': user.id, 'email': user.email, 'name': user.name, 'role': user.role,
+    return {'id': user.id, 'email': user.email, 'username': user.username, 'name': user.name, 'role': user.role,
             'active': user.active, 'permissions': sorted(ROLES.get(user.role, ())),
             'created_at': iso(user.created_at), 'updated_at': iso(user.updated_at)}
 
@@ -92,8 +137,9 @@ def rate_limit(db, scope, identity, limit, seconds):
         raise AccountError('Too many requests; try again later', 429)
 
 
-def new_user(s, email, name, password, role, actor=None):
+def new_user(s, email, name, password, role, actor=None, *, username=None):
     email = email_value(email)
+    username = username_value(username) if username is not None else None
     if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
         raise ValueError('Name must contain 1 to 120 characters')
     if not isinstance(role, str) or role not in ROLES:
@@ -101,12 +147,14 @@ def new_user(s, email, name, password, role, actor=None):
     identity = email_identity(email)
     if s.scalar(select(User.id).where(User.email_hash == identity)) is not None:
         raise AccountError('Email already registered', 409)
-    user = User(email=email, email_hash=identity, name=name.strip(), password_hash=PH.hash(password_value(password)), role=role, active=True)
+    _available_username(s, username)
+    user = User(email=email, email_hash=identity, username=username, name=name.strip(),
+                password_hash=PH.hash(password_value(password)), role=role, active=True)
     s.add(user)
     try:
         s.flush()
     except IntegrityError:
-        raise AccountError('Email already registered', 409) from None
+        raise AccountError('Email or username already registered', 409) from None
     audit(s, actor, 'user.created', user_id=user.id, role=role)
     return user_dict(user)
 
@@ -123,17 +171,66 @@ def _pair(s, session):
             'session_expires_at': iso(session.expires_at)}
 
 
-def login(db, email, password):
-    email = email_value(email)
+def login(db, email=None, password=None, *, username=None):
+    """Accept the historical email argument or an explicit username.
+
+    The historical argument also accepts a username for older clients with a
+    single login field. Never resolve a username containing '@' as an email.
+    """
+    denied = 'Invalid username, email or password'
+    if (email is None) == (username is None):
+        raise ValueError('Supply one username or email')
     if not isinstance(password, str) or len(password) > 128:
-        raise AccountError('Invalid email or password', 401)
+        raise AccountError(denied, 401)
+    try:
+        if username is not None:
+            kind, identity = 'username', username_value(username)
+        elif isinstance(email, str) and '@' in email:
+            kind, identity = 'email', email_value(email)
+        else:
+            kind, identity = 'username', username_value(email)
+    except ValueError:
+        raise AccountError(denied, 401) from None
+
     rate_limit(db, 'login-global', 'all', 120, 60)
-    rate_limit(db, 'login-email', email, 8, 300)
+    resolved = None
+    if kind == 'email':
+        rate_limit(db, 'login-email', identity, 8, 300)
+    else:
+        rate_limit(db, 'login-username', identity, 8, 300)
+        # Discover the canonical account before acquiring a write lock.
+        # Both login methods share the existing per-email quota. Do not
+        # open a second rate-limit transaction while holding a user lock.
+        with db.transaction() as s:
+            matches = s.execute(select(User.id, User.email, User.email_hash, User.username)
+                                .where(_username_matches(identity)).limit(2)).all()
+            if len(matches) == 1 and _same_username(matches[0].username, identity):
+                match = matches[0]
+                try:
+                    resolved = (match.id, email_value(match.email), match.email_hash)
+                except ValueError:
+                    pass
+        if resolved is not None:
+            rate_limit(db, 'login-email', resolved[1], 8, 300)
+
     with db.transaction() as s:
-        user = s.scalar(select(User).where(User.email_hash == email_identity(email)).with_for_update())
+        if kind == 'email':
+            user = s.scalar(select(User).where(User.email_hash == email_identity(identity)).with_for_update())
+        else:
+            user = None
+            if resolved is not None:
+                # Revalidate after taking the lock so a renamed/reassigned
+                # username cannot authenticate a different account.
+                matches = list(s.scalars(select(User).where(_username_matches(identity))
+                                        .order_by(User.id).limit(2).with_for_update()))
+                if len(matches) == 1:
+                    match = matches[0]
+                    if (match.id == resolved[0] and match.email_hash == resolved[2]
+                            and _same_username(match.username, identity)):
+                        user = match
         valid = verify(user.password_hash if user else DUMMY_HASH, password)
         if not (user and user.active and valid):
-            raise AccountError('Invalid email or password', 401)
+            raise AccountError(denied, 401)
         if PH.check_needs_rehash(user.password_hash):
             user.password_hash = PH.hash(password)
         t = now()
