@@ -136,6 +136,7 @@ jobs:
               for sid in (aus, vic):
                   session.get(SourceState, sid).next_fetch_at = start
 
+          os.environ['AUSTENDER_PROVIDER'] = 'rss'
           # Reproduce a refused AusTender feed and a usable Victoria listing.
           # No requests leave this process. Do not use the production database.
           def document(url, **kwargs):
@@ -207,6 +208,90 @@ jobs:
           assert report['denial'] == 'request-blocked' and report['retry_after_seconds'] == 7200
           assert 'PRIVATE_TEST_BODY' not in text
           print('PASS: saved source override, read-only worker probe and safe 403 reporting')
+
+          # Two Stipple pages, a previously saved RSS row and a second scheduled run.
+          # This is a separate SQLite database, with no DNS or HTTP traffic.
+          os.environ.pop('AUSTENDER_PROVIDER', None)
+          assert live.austender_provider() == 'stipple'
+          db = Database(cfg)
+          db.initialize()
+          collector.sync_sources(db, cfg)
+          start = datetime(2026, 12, 20, 8)
+          legacy = live.local.snapshot()[aus][0]
+          def notice(n, published, title):
+              key = f'{n:032x}'
+              return dict(source_id=aus, jurisdiction='AU', kind='tender', page_key=key,
+                          ref='REF-' + str(n), title=title, buyer='Test buyer', categories=[],
+                          published_date=published, closing_date='2027-01-21',
+                          stipple_url='https://www.stipple.sh/tenders/au/test-' + key)
+
+          items = [dict(notice(1, '2026-12-10', legacy['title']), ref=legacy['reference_no'],
+                        buyer=legacy['organisation'], description='Electrical backup power supply'),
+                   notice(2, '2026-12-09', 'Electrical works outside retention'),
+                   notice(3, '2026-12-19', 'Catering'),
+                   notice(4, '2026-12-20', 'Electrical switchboards'),
+                   notice(5, None, 'Electrical missing release date')]
+          mode = 'ok'
+          seen = []
+          def api(request):
+              assert request.url.host == 'www.stipple.sh' and request.url.path == '/v1/tenders'
+              assert request.url.params['source'] == aus and request.url.params['kind'] == 'tender'
+              offset = int(request.url.params['offset'])
+              seen.append(offset)
+              if offset and mode == 'rate':
+                  return httpx.Response(429, headers={'Retry-After': '120'})
+              data = dict(total=len(items), offset=offset, results=items[offset:offset+3],
+                          stale=mode == 'stale', as_of='2026-12-20T07:30:00Z',
+                          coverage={'run_id': 'same', 'sources_empty': [{'source': 'other'}]})
+              if offset and mode == 'changed':
+                  data['coverage']['run_id'] = 'different'
+              if offset and mode == 'duplicate':
+                  data['results'][0] = items[0]
+              return httpx.Response(200, json=data)
+
+          original = live.FeedClient
+          def mock_api(config, source):
+              return original(config, source, transport=httpx.MockTransport(api),
+                              resolver=lambda *a, **kw: [(2, 1, 6, '', ('93.184.216.34', 443))])
+
+          with (patch.object(live, 'FeedClient', side_effect=mock_api),
+                patch.object(live, 'now', return_value=start),
+                patch.object(live.local, 'now', return_value=start),
+                patch.object(collector, 'now', return_value=start),
+                patch('socket.getaddrinfo', side_effect=AssertionError('Unexpected network access'))):
+              prepared = live.local.prepare_import(cfg, {aus: [legacy]}, start)
+              assert live.local.insert_only(db, cfg, prepared, 'fixture')[aus] == (1, 0)
+              with db.transaction() as s:
+                  old = s.scalar(select(Tender))
+                  original_id, deadline = old.id, old.closing_at
+              preview = live.direct_preview(cfg, aus, db=db)
+              assert seen == [0, 3] and preview['eligible'] == 2 and preview['pages'] == 2
+              assert preview['warnings'] and preview['database_changes'] is False
+              for mode in ['rate', 'changed', 'duplicate', 'stale']:
+                  try:
+                      live.direct_preview(cfg, aus, db=db)
+                      raise AssertionError('Invalid snapshot accepted')
+                  except FetchError as exc:
+                      if mode == 'rate':
+                          assert exc.retry_after == 120
+              with db.transaction() as s:
+                  assert list(s.scalars(select(Tender.id))) == [original_id]
+              for mode in ['rate', 'ok', 'ok']:
+                  with db.transaction() as s:
+                      state = s.get(SourceState, aus)
+                      state.next_fetch_at = start
+                      state.last_attempt_at = state.last_success_at = None
+                  run = cli.collect_due_source(db, cfg, aus)
+                  assert run['status'] == ('failed' if mode == 'rate' else 'succeeded'), run
+                  with db.transaction() as s:
+                      saved = list(s.scalars(select(Tender)))
+                      assert len(saved) == (1 if mode == 'rate' else 2)
+                      old = s.get(Tender, original_id)
+                      assert old.tender_url == legacy['tender_url'] and old.closing_at == deadline
+                      if mode == 'ok':
+                          assert {r.reference_no for r in saved} == {legacy['reference_no'], 'REF-4'}
+          db.engine.dispose()
+          print('PASS: Stipple pagination, retry, age, electrical filter, RSS identity and repeat import')
           PY
 
       - name: Run automated tests
@@ -453,7 +538,13 @@ jobs:
                   active = state.lease_until and state.lease_until > at
                   line('WAIT', name, ('Worker is collecting. ' if active else 'Pending worker lease recovery. ') + history)
                   return False
-              if state.last_attempt_at and state.next_fetch_at and state.next_fetch_at > at:
+              # A refusal from the old RSS host does not set the new API's rate limit.
+              # Only the read-only probe may run early. The worker keeps its schedule.
+              switched = (sid == 'austender' and (state.last_error or '').startswith('AusTender returned HTTP 403')
+                          and cli.direct_reader().austender_provider() == 'stipple')
+              if switched:
+                  history = 'Previous RSS request returned HTTP 403. ' + history
+              if not switched and state.last_attempt_at and state.next_fetch_at and state.next_fetch_at > at:
                   code = re.search(r'\bHTTP ([0-9]{3})\b', state.last_error or '')
                   reason = 'Last attempt HTTP ' + code[1] if code else (
                       'Previous fetch failed' if state.last_error else 'Collection interval active')
@@ -501,6 +592,10 @@ jobs:
               warnings = len(data['warnings'])
               details = re.findall(rf'^{label} detail \| HTTP ([0-9]{{3}})$', probe.stdout, re.M)
               summary = f"Live {http}, received {data['received']}, eligible {data['eligible']}, warnings {warnings}."
+              if sid == 'austender' and data.get('provider') == 'stipple':
+                  summary = 'Stipple API. ' + summary
+                  if any(isinstance(w, str) and w.startswith('Stipple skipped ') for w in data['warnings']):
+                      summary += ' Undated notices were excluded.'
               if details:
                   summary += f" Detail requests returning 200: {details.count('200')}/{len(details)}."
               partial = warnings or any(code != '200' for code in details)
@@ -1161,7 +1256,7 @@ jobs:
           {
             echo "Deployed $GITHUB_SHA to https://tenderai.ampecportal.com"
             echo
-            echo "Both offline parsers and the worker schedule check passed."
+            echo "All offline parsers and the worker schedule check passed."
             echo "Probes use saved VPS worker settings. Database counts come from completed collection jobs."
             echo
           } >> "$GITHUB_STEP_SUMMARY"

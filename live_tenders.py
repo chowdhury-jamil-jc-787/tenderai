@@ -10,6 +10,7 @@
     python live_tenders.py --check-db
     python live_tenders.py --aus austender.xml --vic victoria.html
 
+Direct AusTender uses Stipple. Set AUSTENDER_PROVIDER=rss for the original feed.
 Default live mode is direct HTTPS on Linux and the local browser on Mac/Windows.
 The explicit --save flag inserts missing notices per source. If one source fails
 the other is still attempted, successful inserts remain and exit status is 1.
@@ -26,7 +27,7 @@ import io
 import json
 from contextlib import contextmanager, redirect_stdout
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 from pathlib import Path
 import re
@@ -51,7 +52,7 @@ from app.http import FeedClient, retry_after
 from app.db import Database
 from app.errors import FetchError, safe_error
 from app.models import now
-from app.normalization import date_parts, normalize
+from app.normalization import date_parts, iso, normalize
 from app.services.filters import electrical_match
 from app.services import collector, lifecycle, settings_service
 from app.services.paged_tender_queries import mobile_page
@@ -529,6 +530,198 @@ def _add_details(result, client, source, cfg, db):
         result.warnings.append(f"{undated} electrical notices have no confirmed closing date.")
 
 
+STIPPLE_API = "https://www.stipple.sh/v1/tenders"
+STIPPLE_LIMIT = 100
+
+
+def austender_provider():
+    """The scheduled direct reader uses the public Stipple API by default."""
+    provider = os.getenv("AUSTENDER_PROVIDER", "stipple").strip().lower()
+    if provider not in ("stipple", "rss"):
+        raise FetchError("AUSTENDER_PROVIDER must be stipple or rss.")
+    return provider
+
+
+def _stipple_response(response):
+    status = response.status_code
+    print(f"AusTender | HTTP {status}", flush=True)
+    if status != 200:
+        raise FetchError(f"Stipple HTTP {status} fetching AusTender notices.",
+                         retry_after(response.headers.get("retry-after")))
+    if response.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        raise FetchError("Stipple did not return JSON.")
+
+
+def _stipple_page(body, offset, at, maximum):
+    try:
+        page = json.loads(body)
+    except (ValueError, RecursionError):
+        raise FetchError("Invalid Stipple JSON.") from None
+    if not isinstance(page, dict) or page.get("sandbox") or page.get("stale") is not False:
+        raise FetchError("Stipple snapshot is stale, synthetic or missing freshness data.")
+    try:
+        stamp = datetime.fromisoformat(page["as_of"].replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            raise ValueError
+        age = at - stamp.astimezone(timezone.utc).replace(tzinfo=None)
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        raise FetchError("Invalid Stipple refresh timestamp.") from None
+    if not -timedelta(minutes=10) <= age <= timedelta(hours=72):
+        raise FetchError("Stipple snapshot is over 72 hours old or dated in the future.")
+    coverage = page.get("coverage") or {}
+    if not isinstance(coverage, dict) or not isinstance(coverage.get("sources_empty") or [], list) or any(
+            (item.get("source") if isinstance(item, dict) else item) == AUS
+            for item in (coverage.get("sources_empty") or [])):
+        raise FetchError("Stipple reported no AusTender coverage.")
+    total, items = page.get("total"), page.get("results")
+    if (type(total) is not int or not 0 < total <= maximum or page.get("offset") != offset
+            or not isinstance(items, list) or not 0 < len(items) <= min(STIPPLE_LIMIT, total - offset)):
+        raise FetchError("Empty, incomplete or oversized Stipple page.")
+    return (total, page["as_of"], coverage.get("run_id")), items
+
+
+def _stipple_day(value):
+    if value in (None, ""):
+        return None
+    try:
+        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\d", value):
+            return date.fromisoformat(value)
+    except ValueError:
+        pass
+    raise FetchError("Invalid Stipple notice date.")
+
+
+def _stipple_notice(item, stamp, today):
+    if (not isinstance(item, dict) or item.get("source_id", item.get("source")) != AUS
+            or item.get("kind") != "tender" or item.get("jurisdiction", "AU") != "AU"):
+        raise FetchError("Unexpected source or notice type in Stipple results.")
+    key = item.get("page_key")
+    link = item.get("stipple_url")
+    if (not isinstance(key, str) or not re.fullmatch(r"[a-f0-9]{32,64}", key)
+            or not isinstance(link, str) or len(link) > 2048
+            or not re.fullmatch(r"https://www\.stipple\.sh/tenders/au/[a-z0-9-]+-" + key +
+                                r"(?:\?[A-Za-z0-9_.%&=+-]*)?", link)):
+        raise FetchError("Invalid Stipple notice identity or detail link.")
+    title = item.get("title")
+    categories = item.get("categories") or []
+    if (not isinstance(title, str) or not title.strip()
+            or not isinstance(categories, list) or not all(isinstance(v, str) for v in categories)
+            or any(item.get(k) is not None and not isinstance(item[k], str)
+                   for k in ("ref", "buyer", "description"))):
+        raise FetchError("Invalid Stipple notice fields.")
+    published = _stipple_day(item.get("published_date"))
+    closing = _stipple_day(item.get("closing_date"))
+    if published and published > today:
+        raise FetchError("Future Stipple publication date.")
+    return {
+        "external_id": "stipple:" + key, "reference_no": (item.get("ref") or "").strip() or None,
+        "title": title, "organisation": item.get("buyer"), "description": item.get("description"),
+        "country": "Australia", "categories": categories, "tender_url": link,
+        "published_at": iso(published), "closing_at": iso(closing),
+        "status": "closed" if closing and closing < today else "open",
+        "raw_payload": {"import_method": "Stipple public API", "page_key": key,
+                        "stipple_url": link, "as_of": stamp},
+    }
+
+
+def _stipple_existing(db, source, rows, batch_size):
+    """Match saved page IDs first, then unambiguous legacy AusTender notices."""
+    if db is None:
+        return
+    from sqlalchemy import or_, select
+    from app.models import Tender
+    from app.adapters.local_brave import _fill_missing
+
+    zone = ZoneInfo(source.timezone)
+    saved = {}
+    with db.transaction() as session:
+        for start in range(0, len(rows), batch_size):
+            batch = rows[start:start + batch_size]
+            ids = [r["external_id"] for r in batch]
+            refs = [r["reference_no"] for r in batch if r["reference_no"]]
+            matches = select(Tender).where(Tender.source_id == AUS, or_(
+                Tender.external_id.in_(ids), Tender.reference_no.in_(refs)))
+            for old in session.scalars(matches):
+                saved[old.id] = old
+
+    by_key, by_ref = {}, {}
+    for old in saved.values():
+        fields = (old.raw_payload or {}).get("fields") or {}
+        page_key = fields.get("page_key")
+        if page_key:
+            by_key.setdefault("stipple:" + page_key, []).append(old)
+        elif (old.external_id or "").startswith("stipple:"):
+            by_key.setdefault(old.external_id, []).append(old)
+        elif old.reference_no and old.published_at and local.AUS_LINK.fullmatch(old.external_id or ""):
+            by_ref.setdefault((old.reference_no.casefold(), local.local_day(old.published_at, zone)), []).append(old)
+
+    used = set()
+    for row in rows:
+        matches = by_key.get(row["external_id"], [])
+        if not matches and row["reference_no"]:
+            same_ref = by_ref.get((row["reference_no"].casefold(), row["published_at"]), [])
+            matches = [old for old in same_ref if old.title.casefold() == row["title"].casefold()
+                       or (old.organisation and old.organisation.casefold() ==
+                           (row["organisation"] or "").casefold())]
+        if not matches:
+            continue
+        if len(matches) != 1 or matches[0].id in used:
+            raise FetchError("Ambiguous AusTender notice match. No changes saved.")
+        old = matches[0]
+        used.add(old.id)
+        row["external_id"] = old.external_id
+        if local.AUS_LINK.fullmatch(old.tender_url or ""):
+            row["tender_url"] = old.tender_url
+        if old.published_at and local.local_day(old.published_at, zone) == row["published_at"]:
+            if (old.raw_payload or {}).get("normalization", {}).get("published_precision") != "date":
+                row["published_at"] = iso(old.published_at)
+        if old.closing_at and iso(old.closing_date) == row["closing_at"]:
+            row["closing_at"] = iso(old.closing_at)
+        _fill_missing(row, old, source.timezone)
+
+
+def _stipple_collect(cfg, source, db, capture):
+    # Never send portal cookies, validators or credentials to this provider.
+    endpoint = replace(source, url=STIPPLE_API, allowed_hosts=("www.stipple.sh",))
+    at = now()
+    today = at.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(source.timezone)).date()
+    result = FeedResult()
+    snapshot = None
+    seen = set()
+    with FeedClient(cfg, endpoint) as client:
+        client.client.event_hooks["response"].append(_stipple_response)
+        while snapshot is None or len(seen) < snapshot[0]:
+            if result.pages >= cfg.max_pages:
+                raise FetchError("Stipple pagination exceeds the configured page limit.")
+            offset = len(seen)
+            url = f"{STIPPLE_API}?source=austender&kind=tender&limit={STIPPLE_LIMIT}&offset={offset}"
+            client.client.cookies.clear()
+            body = client.get(url, "application/json").body
+            header, items = _stipple_page(body, offset, at, cfg.max_records)
+            if snapshot is not None and snapshot != header:
+                raise FetchError("Stipple snapshot changed between pages. No partial save.")
+            snapshot = header
+            result.pages += 1
+            for item in items:
+                row = _stipple_notice(item, header[1], today)
+                if row["external_id"] in seen:
+                    raise FetchError("Repeated Stipple page or notice. No partial save.")
+                seen.add(row["external_id"])
+                if row["published_at"]:
+                    result.records.append(row)
+            if capture:
+                capture(result.pages, body)
+            client.remaining()
+    if not result.records:
+        raise FetchError("No dated AusTender notices returned by Stipple.")
+    skipped = len(seen) - len(result.records)
+    if skipped:
+        result.warnings.append(f"Stipple skipped {skipped} notice(s) without a publication date.")
+    print(f"Stipple | total {len(seen)} | pages {result.pages} | refreshed {snapshot[1]}", flush=True)
+    _stipple_existing(db, source, result.records, cfg.batch_size)
+    return result
+
+
 class DirectSource:
     """Pass as adapter=DirectSource(source, db) to the existing leased collector."""
 
@@ -539,6 +732,8 @@ class DirectSource:
     def collect(self, cfg, capture=None):
         _validate_source(self.source)
         bounded = replace(cfg, max_bytes=min(cfg.max_bytes, LIMIT))
+        if self.source.id == AUS and austender_provider() == "stipple":
+            return _stipple_collect(bounded, self.source, self.db, capture)
         with _DocumentClient(bounded, self.source) as client:
             result = _direct_listing(client, self.source, bounded, capture)
             _add_details(result, client, self.source, bounded, self.db)
@@ -551,8 +746,11 @@ def direct_preview(cfg, source_id, *, db=None):
     result = DirectSource(collector.source_for(cfg, source_id), db).collect(cfg)
     with redirect_stdout(io.StringIO()):
         prepared = local.prepare_import(cfg, {source_id: result.records}, now()) if result.records else {}
-    return dict(source_id=source_id, received=len(result.records), eligible=len(prepared.get(source_id, {})),
-                warnings=result.warnings, database_changes=False)
+    report = dict(source_id=source_id, received=len(result.records), eligible=len(prepared.get(source_id, {})),
+                  warnings=result.warnings, database_changes=False)
+    if source_id == AUS:
+        report.update(provider=austender_provider(), pages=result.pages)
+    return report
 
 
 def _check_direct():
@@ -571,6 +769,16 @@ def _check_direct():
     <div class="line-item-detail">Issued by: Test agency</div>
     <div class="line-item-detail">UNSPSC 1: 39000000 - Electrical Systems - 100%</div>
     </td></tr></table><div class="paging">Records: 1</div></main>"""
+    key = "a" * 32
+    item = dict(source_id=AUS, kind="tender", page_key=key, title="Lighting",
+                published_date="2026-01-01", closing_date="2026-01-31",
+                stipple_url="https://www.stipple.sh/tenders/au/lighting-" + key)
+    payload = dict(total=1, offset=0, results=[item], stale=False, as_of="2026-01-02T00:00:00Z")
+    header, items = _stipple_page(json.dumps(payload), 0, datetime(2026, 1, 2), 10)
+    row = _stipple_notice(items[0], header[1], date(2026, 1, 2))
+    if row["external_id"] != "stipple:" + key or row["published_at"] != "2026-01-01":
+        raise FetchError("Offline Stipple parser check failed.")
+    print("Stipple | synthetic listing parsed | no network or database")
     for sid, body in ((AUS, feed.encode()), (VIC, listing)):
         source = Source(sid, local.LABEL[sid], "rss" if sid == AUS else "vic_html",
                         website=URLS[sid], url=URLS[sid], enabled=True, default_status="open")
@@ -586,7 +794,7 @@ def args_for_cli():
     checks = parser.add_mutually_exclusive_group()
     checks.add_argument("--check-db", action="store_true", help="Read current opening counts and titles")
     checks.add_argument("--check-browser", action="store_true", help="Offline browser smoke test")
-    checks.add_argument("--check-direct", action="store_true", help="Offline RSS and Victoria parser checks")
+    checks.add_argument("--check-direct", action="store_true", help="Offline Stipple, RSS and Victoria parser checks")
     checks.add_argument("--check-access", action="store_true",
                         help="Probe with environment settings only, without database access")
     checks.add_argument("--check-worker-access", action="store_true",

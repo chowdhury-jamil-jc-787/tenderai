@@ -187,6 +187,8 @@ def direct_status(db, cfg):
             state = session.get(SourceState, sid)
             enabled = bool(src and src.enabled)
             entry = dict(enabled=enabled, registered=state is not None, eligible_from=None)
+            if sid == 'austender' and owner == 'main':
+                entry['provider'] = direct_reader().austender_provider()
             report['sources'][sid] = entry
             if state is not None:
                 error = state.last_error or ''
@@ -217,7 +219,8 @@ def direct_status(db, cfg):
 
 def show_direct_schedule(db, cfg):
     report = direct_status(db, cfg)
-    print('Main worker | direct HTTPS | AusTender RSS and Victoria open search', flush=True)
+    provider = 'Stipple' if direct_reader().austender_provider() == 'stipple' else 'RSS'
+    print(f'Main worker | direct HTTPS | AusTender via {provider} and Victoria open search', flush=True)
     print('Daily collection from 14:00 Asia/Dhaka' if cfg.daily_collection else
           'Daily collection disabled. Source intervals apply.', flush=True)
     if report['owner'] != 'main':
@@ -310,6 +313,8 @@ def main():
                 directory=Path('probe-output')/args.source_id
                 directory.mkdir(parents=True,exist_ok=True)
                 ext={'rss':'xml','nt_html':'html','vic_html':'html'}.get(cfg.sources[args.source_id].format,'json')
+                if args.source_id == 'austender' and direct_reader().austender_provider() == 'stipple':
+                    ext = 'json'
                 path=directory/f'page-{page:03d}.{ext}'
                 path.write_bytes(body)
                 print(f'Saved {path}',flush=True)
