@@ -2,8 +2,11 @@
 
 Use the public Release Date search one calendar day at a time. A weekly
 window, a document version and a first-seen timestamp cannot date a notice.
+For a verified missing date, run python -m app.adapters.wa_html --help.
+The manual repair is never invoked by scheduled collection.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 import re
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
@@ -145,8 +148,9 @@ def _release_dates(client, cfg, accept, result, window):
     matches = {}
     can_continue = True
     for index in range((last - first).days + 1):
-        # Older releases leave the rolling listing first.
-        day = first + timedelta(days=index)
+        # New notices usually appear in the last one or two Perth days.
+        # Keep confirmed matches even if an older search becomes unavailable.
+        day = last - timedelta(days=index)
         if result.pages >= cfg.max_pages:
             result.warnings.append('WA release search reached the configured page limit.')
             break
@@ -184,6 +188,15 @@ def _release_dates(client, cfg, accept, result, window):
         row['published_at'] = next(iter(days)).isoformat()
         row['raw_payload']['published_origin'] = 'WA single-day release search'
     return can_continue
+
+
+def _needs_release_date(cfg, row):
+    """Check the same electrical scope used by the collector."""
+    from types import SimpleNamespace
+    from app.services.filters import electrical_match
+    return not row.get('published_at') and (
+        not cfg.electrical_ingest or electrical_match(row, SimpleNamespace(categories=()))
+    )
 
 
 def parse_detail(body, reference):
@@ -232,6 +245,24 @@ def parse_detail(body, reference):
                 published_at=published, specification_document_count=count)
 
 
+def _merge_details(records):
+    incomplete = 0
+    for row in records:
+        detail = row['raw_payload'].get('detail')
+        if detail is None:
+            incomplete += 1
+            continue
+        row['categories'] = list(dict.fromkeys(row['categories'] + [
+            u['description'] for u in detail['unspsc'] if u.get('description')]))
+        row['location'] = ', '.join(detail['regions']) or None
+        row['description'] = detail['description'] or row['description']
+        if detail.get('published_at') and detail.get('published_origin', 'WA detail') == 'WA detail':
+            row['published_at'] = detail['published_at']
+            row['raw_payload']['published_origin'] = 'WA detail'
+        row['specification_document_count'] = detail['specification_document_count']
+    return incomplete
+
+
 class WAHTMLAdapter(Adapter):
     accept = 'text/html, application/xhtml+xml'
     load_details = None
@@ -273,8 +304,11 @@ class WAHTMLAdapter(Adapter):
                         row['raw_payload']['detail_checked_at'] = checked.isoformat()
                 if not checked or checked <= cutoff:
                     pending.append((checked or datetime.min, row))
-            if not _release_dates(client, cfg, self.accept, result, _release_window(listing)):
+            window = _release_window(listing)
+            searched = bool(window and any(_needs_release_date(cfg, row) for row in result.records))
+            if searched and not _release_dates(client, cfg, self.accept, result, window):
                 pending.clear()
+            details_available = True
             pending.sort(key=lambda pair: pair[0])
             # Keep a valid listing usable even if an optional detail page is unavailable.
             for _, row in pending[:MAX_DETAIL_REQUESTS]:
@@ -286,6 +320,7 @@ class WAHTMLAdapter(Adapter):
                         raise FetchError('WA detail redirected to a different record')
                 except FetchError as exc:
                     result.warnings.append(f"WA detail {row['external_id']} unavailable: {exc}")
+                    details_available = False
                     # Avoid further requests after a refusal or network error.
                     break
                 try:
@@ -296,30 +331,22 @@ class WAHTMLAdapter(Adapter):
                 row['raw_payload'].update(detail=detail, detail_checked_at=datetime.now(
                     timezone.utc).replace(tzinfo=None).isoformat())
 
-        incomplete = 0
-        for row in result.records:
-            detail = row['raw_payload'].get('detail')
-            if detail is None:
-                incomplete += 1
-                continue
-            row['categories'] = list(dict.fromkeys(row['categories'] + [
-                u['description'] for u in detail['unspsc'] if u.get('description')]))
-            row['location'] = ', '.join(detail['regions']) or None
-            row['description'] = detail['description'] or row['description']
-            if detail.get('published_at') and detail.get('published_origin', 'WA detail') == 'WA detail':
-                row['published_at'] = detail['published_at']
-                row['raw_payload']['published_origin'] = 'WA detail'
-            row['specification_document_count'] = detail['specification_document_count']
+            incomplete = _merge_details(result.records)
+            # An electrical category can be visible only in the detail table.
+            if (window and not searched and details_available
+                    and any(_needs_release_date(cfg, row) for row in result.records)):
+                _release_dates(client, cfg, self.accept, result, window)
+
         if incomplete:
             result.warnings.append(f'{incomplete} WA notices have listing data only. Details pending.')
         missing = 0
         for row in result.records:
             if row.get('published_at'):
                 row['raw_payload']['published_at'] = row['published_at']
-            else:
+            elif _needs_release_date(cfg, row):
                 missing += 1
         if missing:
-            result.warnings.append(f'{missing} WA notices have no verified release date.')
+            result.warnings.append(f'{missing} WA candidates have no verified release date.')
         if capture:
             # Never save HTML, session URLs or cookies in probe output.
             import json
@@ -356,3 +383,132 @@ def saved_details(db, ids):
                     checked = None
                 found[external] = checked if 'unspsc' in detail else None, detail
     return found
+
+
+class _RepairError(ValueError):
+    """An operator-safe validation error."""
+
+
+def _verified_dates(db, specs, *, apply=False):
+    """Repair missing WA dates from independently verified daily results.
+
+    This is a separate operator action. Never run it from the collector.
+    Each row is bound to the WA portal ID, reference and closing date.
+    """
+    from sqlalchemy import select
+    from app.models import SourceState, Tender, now
+    from app.normalization import digest
+    from app.services.ingest import record_revision, snapshot
+
+    zone = ZoneInfo(ZONE)
+    today = now().replace(tzinfo=timezone.utc).astimezone(zone).date()
+    requested = {}
+    for external, ref, release, deadline in specs:
+        day, end = date.fromisoformat(release), date.fromisoformat(deadline)
+        if (not re.fullmatch(r'[0-9]{1,32}', external) or external in requested
+                or not ref.strip() or day > today or day > end):
+            raise _RepairError('Invalid or duplicated WA date input.')
+        requested[external] = (ref, day, end)
+    if not requested:
+        raise _RepairError('No WA notices specified.')
+
+    report = []
+    with db.transaction() as session:
+        source = session.get(SourceState, 'wa_tenders', with_for_update=apply)
+        if source is None or source.active_run_id is not None:
+            raise _RepairError('WA is unregistered or has an active collection.')
+        query = select(Tender).where(
+            Tender.source_id == 'wa_tenders', Tender.external_id.in_(list(requested))
+        ).order_by(Tender.id)
+        rows = list(session.scalars(query.with_for_update() if apply else query))
+        if len(rows) != len(requested) or {r.external_id for r in rows} != set(requested):
+            raise _RepairError('Expected one existing WA row per requested ID.')
+        for row in rows:
+            ref, day, end = requested[row.external_id]
+            if (row.reference_no != ref or row.closing_date != end
+                    or detail_id(row.tender_url) != row.external_id):
+                raise _RepairError(f'WA notice {row.external_id} no longer matches the evidence.')
+            if row.published_at is not None:
+                local = row.published_at.replace(tzinfo=timezone.utc).astimezone(zone)
+                if local.date() != day:
+                    raise _RepairError(f'WA notice {row.external_id} already has a different date.')
+                report.append((ref, day, 'already correct'))
+                continue
+            payload = dict(row.raw_payload or {})
+            fields = dict(payload.get('fields') or {})
+            for cached in (fields.get('published_at'), (fields.get('detail') or {}).get('published_at')):
+                if cached and date_parts(cached, ZONE)[1] != day:
+                    raise _RepairError(f'Conflicting cached date for {ref}.')
+            report.append((ref, day, 'updated' if apply else 'would update'))
+            if not apply:
+                continue
+            before = snapshot(row)
+            row.published_at = datetime.combine(day, time.min, zone).astimezone(
+                timezone.utc).replace(tzinfo=None)
+            fields.update(published_at=day.isoformat(), published_origin='Verified WA daily search',
+                          release_search_url=_day_url(day))
+            metadata = dict(payload.get('normalization') or {})
+            metadata.update(published_precision='date', timezone=ZONE)
+            row.raw_payload = dict(payload, fields=fields, normalization=metadata)
+            row.updated_at = now()
+            # Same normalized fields as the collector, excluding database bookkeeping.
+            excluded = {'id', 'source_id', 'raw_payload', 'content_hash', 'first_seen_at',
+                        'last_seen_at', 'last_seen_run_id', 'updated_at'}
+            row.content_hash = digest({c.name: getattr(row, c.name) for c in Tender.__table__.columns
+                                       if c.name not in excluded})
+            record_revision(session, row, before, kind='wa_release_backfill')
+    return report
+
+
+def _main():
+    import argparse
+    from app.config import settings
+    from app.db import Database
+    from app.errors import safe_error
+
+    parser = argparse.ArgumentParser(description='Check or fill verified WA release dates only')
+    parser.add_argument('--verified', action='append', nargs=4, required=True,
+                        metavar=('WA_ID', 'REFERENCE', 'RELEASE', 'CLOSING'))
+    parser.add_argument('--apply', action='store_true', help='Commit all checked dates in one transaction')
+    args = parser.parse_args()
+    db = None
+    try:
+        cfg = settings()
+        if cfg.database_url.get_backend_name() != 'mysql':
+            raise _RepairError('Expected the configured MySQL database.')
+        db = Database(cfg)
+        report = _verified_dates(db, args.verified, apply=args.apply)
+        print('Committed' if args.apply else 'Preview only')
+        for ref, day, status in report:
+            print(f'{ref} | {day} Perth | {status}')
+        if args.apply:
+            # Re-read committed values through a new session, not the write session.
+            from sqlalchemy import select
+            from app.models import Tender
+            with db.transaction() as session:
+                rows = session.execute(select(Tender.external_id, Tender.reference_no, Tender.published_at)
+                    .where(Tender.source_id == 'wa_tenders',
+                           Tender.external_id.in_([x[0] for x in args.verified]))).all()
+            confirmed = {(key, ref, stamp.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(ZONE)).date())
+                         for key, ref, stamp in rows if stamp}
+            if confirmed != {(key, ref, date.fromisoformat(day)) for key, ref, day, _ in args.verified}:
+                print('Committed, but database verification failed. Check WA records.')
+                return 1
+            print(f'Verified {len(confirmed)} WA release dates in MySQL.')
+        return 0
+    except _RepairError as exc:
+        print('WA date check stopped:', exc)
+        return 1
+    except ValueError:
+        print('WA date check stopped: invalid settings or dates. Use YYYY-MM-DD.')
+        return 1
+    except Exception as exc:
+        print('WA date check stopped:', safe_error(exc))
+        return 1
+    finally:
+        if db is not None:
+            db.engine.dispose()
+
+
+if __name__ == '__main__':
+    raise SystemExit(_main())
