@@ -5,6 +5,7 @@ WA_RELEASE_MODE=weekly uses only public GET listings and detail pages.
 Only an explicit date or a unique intersection of official Release Date ranges
 can date a listing. Never use document dates or collection timestamps.
 --check-details reads live public detail links without the database or date form.
+--check-saved reports the last committed WA collection without contacting WA.
 --check-weekly previews evidence from today's listing and saved WA rows.
 --check-release tests the direct form independently, without cached dates.
 For a verified missing date, run python -m app.adapters.wa_html --help.
@@ -32,6 +33,9 @@ DETAIL_PATH = '/watenders/tender/display/tender-details.action'
 DETAIL_BASE = 'https://' + WA_HOST + DETAIL_PATH
 DETAIL_REFRESH = timedelta(hours=24)
 MAX_DETAIL_REQUESTS = 50
+DETAIL_INTERVAL = 4.0  # Seconds between WA request starts, including the first detail.
+RESUME_LABEL = ' Resume after WA ID '
+
 MAX_RELEASE_DAYS = 8  # "New This Week" includes both ends of the seven-day span.
 SEARCH_BASE = WA_URL.split('?', 1)[0]
 WEEKLY_RETURN = '/tender/search/tender-search.action?action=advanced-tender-search-new-tenders'
@@ -438,14 +442,34 @@ def _detail_links(listing):
     return links
 
 
-def _queue(cfg, pending):
+class _SavedDetails(dict):
+    """Existing ID -> (timestamp, detail) mapping with optional job progress."""
+    resume_after = None
+
+
+def _resume_id(summary):
+    # The collector already commits warnings with the data in one transaction.
+    # Only a public numeric position is needed. No unrelated tender is cached.
+    if not isinstance(summary, dict) or not isinstance(summary.get('warnings'), list):
+        return None
+    for item in summary['warnings']:
+        if isinstance(item, str) and item.startswith('WA details:'):
+            position = item.partition(RESUME_LABEL)[2]
+            if re.fullmatch(r'[0-9]{1,32}', position):
+                return position
+    return None
+
+
+def _queue(cfg, pending, resume_after=None):
     """Prioritise relevant notices, then rotate ties when a list spans several runs."""
     if not pending:
         return []
     groups = {}
     day = datetime.now(ZoneInfo(ZONE)).date().toordinal()
     for checked, row in pending:
-        priority = (not _in_scope(cfg, row), 'detail' in row['raw_payload'], checked)
+        # A retained notice may have qualified through its detail categories.
+        stored = 'detail' in row['raw_payload']
+        priority = (not (stored or _in_scope(cfg, row)), stored, checked)
         groups.setdefault(priority, []).append(row)
     ordered = []
     for priority in sorted(groups):
@@ -453,11 +477,30 @@ def _queue(cfg, pending):
         # Rotate a bounded batch so a long list does not always end at the same IDs.
         step = MAX_DETAIL_REQUESTS if len(rows) > MAX_DETAIL_REQUESTS else 1
         start = (day * step) % len(rows)
+        # Rotate within a priority group only. A checkpoint can never replace
+        # a listing URL or move unrelated records ahead of electrical leads.
+        if resume_after:
+            for index, item in enumerate(rows):
+                if item['external_id'] == resume_after:
+                    start = index + 1
+                    break
         ordered.extend(rows[start:] + rows[:start])
     return ordered
 
 
-def _read_details(client, cfg, accept, listing, pending, result):
+def _pause_before_detail(client, cfg):
+    previous = getattr(client, 'last_request', None)
+    interval = max(DETAIL_INTERVAL, cfg.delay_ms / 1000)
+    pause = 0 if previous is None else max(0, interval - (clock.monotonic() - previous))
+    # Reserve a full request timeout and some time to finish parsing.
+    if client.remaining() <= cfg.http_timeout + pause + 1:
+        return False
+    if pause:
+        clock.sleep(pause)
+    return True
+
+
+def _read_details(client, cfg, accept, listing, pending, result, *, saved=None):
     """Read each distinct public notice at most once, within the shared budget.
 
     A missing or forbidden individual record need not invalidate another one.
@@ -465,7 +508,7 @@ def _read_details(client, cfg, accept, listing, pending, result):
     refusals. Never replay a refused request or try a different route for it.
     """
     links = _detail_links(listing)
-    queue = _queue(cfg, pending)
+    queue = _queue(cfg, pending, getattr(saved, 'resume_after', None))
     attempted = denied = 0
     matched = []
     stopped = False
@@ -487,7 +530,7 @@ def _read_details(client, cfg, accept, listing, pending, result):
         session = getattr(client, 'client', None)
         hooks = session.event_hooks['response'] if isinstance(session, httpx.Client) else None
         try:
-            if client.remaining() <= cfg.http_timeout + cfg.delay_ms / 1000 + 1:
+            if not _pause_before_detail(client, cfg):
                 result.warnings.append('WA detail fetch reached its time budget.')
                 stopped = True
                 break
@@ -533,12 +576,17 @@ def _read_details(client, cfg, accept, listing, pending, result):
             result.warnings.append(f'WA detail {key} incomplete. Saved detail retained.')
             continue
         matched.append((row, detail))
+        if saved is None and (len(matched) == 1 or len(matched) % 5 == 0):
+            print(f'Live details matched {len(matched)}/{len(queue)}', flush=True)
 
     if attempted < len(queue):
-        result.warnings.append(
-            f'WA details: {attempted} attempted, {len(matched)} refreshed, '
-            f'{len(queue) - attempted} deferred to a later collection.'
-        )
+        note = (f'WA details: {attempted} attempted, {len(matched)} refreshed, '
+                f'{len(queue) - attempted} deferred to a later collection.')
+        if isinstance(saved, _SavedDetails):
+            last = queue[attempted - 1]['external_id'] if attempted else saved.resume_after
+            if last:
+                note += RESUME_LABEL + last
+        result.warnings.append(note)
     log.info('WA public details: queued=%d attempted=%d refreshed=%d denied=%d',
              len(queue), attempted, len(matched), denied)
     return matched, not stopped
@@ -618,7 +666,8 @@ class WAHTMLAdapter(Adapter):
             if searched and not _release_dates(client, cfg, self.accept, result, window, listing):
                 pending.clear()
             # Keep verified data for any notice whose refresh is deferred or refused.
-            details, details_available = _read_details(client, cfg, self.accept, listing, pending, result)
+            details, details_available = _read_details(
+                client, cfg, self.accept, listing, pending, result, saved=cache)
             for row, detail in details:
                 # A conflicting refreshed detail must not silently move an existing
                 # release day or change its retention cutoff.
@@ -667,9 +716,14 @@ class WAHTMLAdapter(Adapter):
 def saved_details(db, ids):
     """Reuse public WA details on brief failures, with no dedicated WA table."""
     from sqlalchemy import select
-    from app.models import Tender
-    found = {}
+    from app.models import FetchRun, SourceState, Tender
+    found = _SavedDetails()
     with db.transaction() as session:
+        summary = session.scalar(select(FetchRun.result).join(
+            SourceState, SourceState.last_success_run_id == FetchRun.id).where(
+                SourceState.id == 'wa_tenders', FetchRun.source_id == 'wa_tenders',
+                FetchRun.status == 'succeeded'))
+        found.resume_after = _resume_id(summary)
         for offset in range(0, len(ids), 250):
             rows = session.execute(select(Tender.external_id, Tender.raw_payload, Tender.published_at).where(
                 Tender.source_id == 'wa_tenders',
@@ -777,6 +831,8 @@ def _verified_dates(db, specs, *, apply=False):
 def _check_details(cfg):
     """No cached rows, saved dates, POST requests, writes or job changes."""
     print('WA details | live public GET | no database or cached details', flush=True)
+    print(f'Minimum interval {max(DETAIL_INTERVAL, cfg.delay_ms / 1000):g}s | '
+          f'fetch budget {cfg.fetch_budget}s', flush=True)
     accept = WAHTMLAdapter.accept
     with FeedClient(cfg, cfg.sources['wa_tenders']) as client:
         response = client.get(WA_URL, accept)
@@ -805,6 +861,63 @@ def _check_details(cfg):
     print('INCOMPLETE' if missing else 'PASS',
           f'| {len(rows) - missing}/{len(rows)} live WA detail pages matched')
     return int(bool(missing))
+
+
+def _check_saved(db):
+    """Read committed rows for the latest successful job, separate from live coverage."""
+    from sqlalchemy import select
+    from app.models import FetchRun, SourceState, Tender
+
+    print('WA | read only | configured database | no portal requests')
+    with db.transaction() as session:
+        state = session.get(SourceState, 'wa_tenders')
+        if not state or not state.last_success_run_id:
+            print('No successful WA job recorded.')
+            return 1
+        run = session.get(FetchRun, state.last_success_run_id)
+        if not run or run.source_id != 'wa_tenders' or run.status != 'succeeded':
+            print('Successful WA job history unavailable.')
+            return 1
+        summary = run.result or {}
+        print(f'Last successful WA job #{run.id} | finished {iso(run.finished_at)}')
+        if state.active_run_id:
+            print(f'Job #{state.active_run_id} still running. Showing previous commit.')
+        if state.last_error:
+            print('WARNING | A more recent attempt failed. Check job history.')
+        print(' | '.join(f'{k}={summary.get(k, "-")}' for k in
+                         ('received', 'selected', 'new', 'updated', 'unchanged')))
+        for warning in summary.get('warnings', []):
+            if str(warning).startswith('WA ') or re.match(r'^\d+ WA ', str(warning)):
+                print('WARNING |', warning)
+
+        rows = session.execute(select(Tender.external_id, Tender.reference_no,
+            Tender.published_at, Tender.closing_date, Tender.raw_payload).where(
+                Tender.source_id == 'wa_tenders', Tender.last_seen_run_id == run.id
+            ).order_by(Tender.external_id)).all()
+        fresh = cached = 0
+        for external, ref, opened, closing, payload in rows:
+            fields = (payload or {}).get('fields') or {}
+            detail = fields.get('detail') or {}
+            status = 'listing only'
+            if isinstance(detail, dict) and 'unspsc' in detail:
+                try:
+                    stamp = datetime.fromisoformat(fields.get('detail_checked_at', ''))
+                    if stamp.tzinfo:
+                        stamp = stamp.astimezone(timezone.utc).replace(tzinfo=None)
+                except (TypeError, ValueError):
+                    stamp = None
+                if stamp and run.finished_at and run.started_at <= stamp < run.finished_at + timedelta(seconds=1):
+                    fresh += 1
+                    status = 'refreshed'
+                else:
+                    cached += 1
+                    status = 'saved earlier or time unknown'
+            day = opened.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(ZONE)).date() if opened else '-'
+            print(f'{external} | {ref} | opening {day} | closing {closing or "-"} | {status}')
+        expected = sum(summary.get(k, 0) for k in ('new', 'updated', 'unchanged'))
+        print(f'Job rows {len(rows)}/{expected} | refreshed {fresh} | cached {cached} | '
+              f'listing only {len(rows) - fresh - cached}')
+        return int(len(rows) != expected or fresh + cached != len(rows))
 
 
 def _check_weekly(cfg, db):
@@ -898,6 +1011,8 @@ def _main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument('--check-details', action='store_true',
                       help='Check live WA public detail pages, without MySQL or date searches')
+    mode.add_argument('--check-saved', action='store_true',
+                      help='Read last committed WA rows and distinguish cached details')
     mode.add_argument('--check-weekly', action='store_true',
                       help='Read current WA window and stored release evidence without writing')
     mode.add_argument('--check-release', action='store_true',
@@ -915,6 +1030,9 @@ def _main():
             return _check_details(cfg)
         if args.check_release:
             return _check_release(cfg)
+        if args.check_saved:
+            db = Database(cfg)
+            return _check_saved(db)
         if args.check_weekly:
             db = Database(cfg)
             return _check_weekly(cfg, db)
@@ -947,7 +1065,7 @@ def _main():
         print('WA date check stopped: invalid settings or dates. Use YYYY-MM-DD.')
         return 1
     except Exception as exc:
-        print('WA date check stopped:', safe_error(exc))
+        print('WA check stopped:', safe_error(exc))
         return 1
     finally:
         if db is not None:
