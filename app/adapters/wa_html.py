@@ -4,6 +4,7 @@ WA_RELEASE_MODE=auto also checks the public one-day form when dates are missing.
 WA_RELEASE_MODE=weekly uses only public GET listings and detail pages.
 Only an explicit date or a unique intersection of official Release Date ranges
 can date a listing. Never use document dates or collection timestamps.
+--check-details reads live public detail links without the database or date form.
 --check-weekly previews evidence from today's listing and saved WA rows.
 --check-release tests the direct form independently, without cached dates.
 For a verified missing date, run python -m app.adapters.wa_html --help.
@@ -11,6 +12,7 @@ The manual repair is never invoked by scheduled collection.
 """
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
+import logging
 import os
 import re
 import time as clock
@@ -32,6 +34,8 @@ DETAIL_REFRESH = timedelta(hours=24)
 MAX_DETAIL_REQUESTS = 50
 MAX_RELEASE_DAYS = 8  # "New This Week" includes both ends of the seven-day span.
 SEARCH_BASE = WA_URL.split('?', 1)[0]
+WEEKLY_RETURN = '/tender/search/tender-search.action?action=advanced-tender-search-new-tenders'
+log = logging.getLogger(__name__)
 
 
 def clean(element):
@@ -390,7 +394,11 @@ def parse_detail(body, reference):
     scope = '\n'.join(clean(td) for td in description.select('tr > td') if not td.find_parent('td')) if description else ''
     documents = doc.select_one('#documents')
     files = documents.find_next('table') if documents else None
-    count = len(files.select('.LIST_TITLE')) if files and 'nospace2' in files.get('class', []) else None
+    names = None
+    if files and 'nospace2' in files.get('class', []):
+        # Names only. The supplier download links may require a login.
+        names = [clean(item) for item in files.select('.LIST_TITLE') if clean(item)]
+    count = len(names) if names is not None else None
     briefings = []
     for section in doc.select('table#briefing'):
         dates = []
@@ -400,7 +408,140 @@ def parse_detail(body, reference):
                 dates.append(iso(stamp))
         briefings.append({'type': clean(section.find('th')), 'starts_at': dates})
     return dict(regions=regions, unspsc=unspsc, briefings=briefings, description=scope,
-                published_at=published, specification_document_count=count)
+                published_at=published, specification_document_count=count,
+                specification_document_names=names)
+
+
+def _detail_links(listing):
+    """Reproduce the official weekly navigation without persisting session URLs.
+
+    Use the portal's return path only when it exactly matches the known weekly
+    search. Never follow arbitrary query parameters or cross-origin URLs.
+    """
+    links = {}
+    for tr in listing.select('#tenderSearchResultsTable tbody > tr'):
+        cells = tr.find_all('td', recursive=False)
+        anchor = cells[3].select_one('a[href]') if len(cells) >= 4 else None
+        if anchor is None:
+            continue
+        href = anchor['href']
+        key = detail_id(href)
+        try:
+            args = parse_qs(urlsplit(href).query, keep_blank_values=True, max_num_fields=16)
+        except ValueError:
+            continue
+        if (args.get('action') == ['display-tender-details']
+                and args.get('returnUrl') == [WEEKLY_RETURN]):
+            links[key] = DETAIL_BASE + '?' + urlencode({
+                'id': key, 'action': 'display-tender-details', 'returnUrl': WEEKLY_RETURN,
+            })
+    return links
+
+
+def _queue(cfg, pending):
+    """Prioritise relevant notices, then rotate ties when a list spans several runs."""
+    if not pending:
+        return []
+    groups = {}
+    day = datetime.now(ZoneInfo(ZONE)).date().toordinal()
+    for checked, row in pending:
+        priority = (not _in_scope(cfg, row), 'detail' in row['raw_payload'], checked)
+        groups.setdefault(priority, []).append(row)
+    ordered = []
+    for priority in sorted(groups):
+        rows = sorted(groups[priority], key=lambda item: item['external_id'])
+        # Rotate a bounded batch so a long list does not always end at the same IDs.
+        step = MAX_DETAIL_REQUESTS if len(rows) > MAX_DETAIL_REQUESTS else 1
+        start = (day * step) % len(rows)
+        ordered.extend(rows[start:] + rows[:start])
+    return ordered
+
+
+def _read_details(client, cfg, accept, listing, pending, result):
+    """Read each distinct public notice at most once, within the shared budget.
+
+    A missing or forbidden individual record need not invalidate another one.
+    Stop on rate limits, explicit retry delays, gateway blocks or repeated
+    refusals. Never replay a refused request or try a different route for it.
+    """
+    links = _detail_links(listing)
+    queue = _queue(cfg, pending)
+    attempted = denied = 0
+    matched = []
+    stopped = False
+    for row in queue[:MAX_DETAIL_REQUESTS]:
+        key = row['external_id']
+        target = links.get(key, row['tender_url'])
+        status = None
+        gateway = False
+
+        def observe(response):
+            nonlocal status, gateway
+            status = response.status_code
+            headers = response.headers
+            gateway = (headers.get('cf-mitigated', '').lower() == 'challenge'
+                       or (status == 403 and (
+                           'application-gateway' in headers.get('server', '').lower()
+                           or 'cloudfront' in headers.get('x-cache', '').lower())))
+
+        session = getattr(client, 'client', None)
+        hooks = session.event_hooks['response'] if isinstance(session, httpx.Client) else None
+        try:
+            if client.remaining() <= cfg.http_timeout + cfg.delay_ms / 1000 + 1:
+                result.warnings.append('WA detail fetch reached its time budget.')
+                stopped = True
+                break
+            if hooks is not None:
+                hooks.append(observe)
+            attempted += 1
+            page = client.get(target, accept)
+        except FetchError as exc:
+            match = re.match(r'HTTP (\d{3})\b', str(exc))
+            if match:
+                status = int(match[1])
+            reason = f'HTTP {status}' if status and status >= 400 else 'request failed'
+            if gateway:
+                reason += ' (gateway or verification required)'
+            result.warnings.append(f'WA detail {key} unavailable: {reason}.')
+            if status == 403:
+                denied += 1
+            if (exc.retry_after is not None or gateway or denied >= 2
+                    or status not in (403, 404, 410)):
+                stopped = True
+                break
+            continue
+        finally:
+            if hooks is not None and observe in hooks:
+                hooks.remove(observe)
+        if gateway:
+            result.warnings.append(f'WA detail {key} requires verification.')
+            stopped = True
+            break
+        try:
+            if detail_id(page.url) != key:
+                raise FetchError('WA detail redirected to a different record')
+            detail = parse_detail(page.body, row['reference_no'])
+        except FetchError as exc:
+            result.warnings.append(f'WA detail {key} skipped: {exc}')
+            if str(exc) == 'WA public tender details unavailable':
+                stopped = True
+                break
+            continue
+        # A truncated page must not replace a previously useful record.
+        old = row['raw_payload'].get('detail') or {}
+        if any(old.get(k) and not detail.get(k) for k in ('regions', 'unspsc', 'description')):
+            result.warnings.append(f'WA detail {key} incomplete. Saved detail retained.')
+            continue
+        matched.append((row, detail))
+
+    if attempted < len(queue):
+        result.warnings.append(
+            f'WA details: {attempted} attempted, {len(matched)} refreshed, '
+            f'{len(queue) - attempted} deferred to a later collection.'
+        )
+    log.info('WA public details: queued=%d attempted=%d refreshed=%d denied=%d',
+             len(queue), attempted, len(matched), denied)
+    return matched, not stopped
 
 
 def _merge_details(records):
@@ -476,27 +617,9 @@ class WAHTMLAdapter(Adapter):
             searched = bool(window and any(_needs_release_date(cfg, row) for row in result.records))
             if searched and not _release_dates(client, cfg, self.accept, result, window, listing):
                 pending.clear()
-            details_available = True
-            # Spend the remaining time on likely electrical notices first.
-            pending.sort(key=lambda pair: (not _in_scope(cfg, pair[1]), pair[0]))
-            # Keep a valid listing usable even if an optional detail page is unavailable.
-            for _, row in pending[:MAX_DETAIL_REQUESTS]:
-                try:
-                    if client.remaining() <= cfg.http_timeout + cfg.delay_ms / 1000 + 1:
-                        break
-                    detail_page = client.get(row['tender_url'], self.accept)
-                    if detail_id(detail_page.url) != row['external_id']:
-                        raise FetchError('WA detail redirected to a different record')
-                except FetchError as exc:
-                    result.warnings.append(f"WA detail {row['external_id']} unavailable: {exc}")
-                    details_available = False
-                    # Avoid further requests after a refusal or network error.
-                    break
-                try:
-                    detail = parse_detail(detail_page.body, row['reference_no'])
-                except FetchError as exc:
-                    result.warnings.append(f"WA detail {row['external_id']} skipped: {exc}")
-                    continue
+            # Keep verified data for any notice whose refresh is deferred or refused.
+            details, details_available = _read_details(client, cfg, self.accept, listing, pending, result)
+            for row, detail in details:
                 # A conflicting refreshed detail must not silently move an existing
                 # release day or change its retention cutoff.
                 previous = saved_days.get(_key(row))
@@ -651,6 +774,39 @@ def _verified_dates(db, specs, *, apply=False):
     return report
 
 
+def _check_details(cfg):
+    """No cached rows, saved dates, POST requests, writes or job changes."""
+    print('WA details | live public GET | no database or cached details', flush=True)
+    accept = WAHTMLAdapter.accept
+    with FeedClient(cfg, cfg.sources['wa_tenders']) as client:
+        response = client.get(WA_URL, accept)
+        if response.url.split('?', 1)[0] != SEARCH_BASE:
+            raise FetchError('WA redirected away from the tender search')
+        listing = BeautifulSoup(response.body, 'html.parser')
+        rows = _listing_rows(listing)
+        if not rows or len(rows) > cfg.max_records:
+            raise FetchError('Empty or oversized WA listing. No detail check performed.')
+        result = FeedResult(records=rows, pages=1)
+        pending = [(datetime.min, row) for row in rows]
+        print(f'Weekly listing | {len(rows)} notices', flush=True)
+        details, _ = _read_details(client, cfg, accept, listing, pending, result)
+        for row, detail in details:
+            row['raw_payload']['detail'] = detail
+    missing = _merge_details(rows)
+    for row in rows:
+        if _in_scope(cfg, row) or 'detail' not in row['raw_payload']:
+            status = 'matched' if 'detail' in row['raw_payload'] else 'pending'
+            print(f"{row['external_id']} | {row['reference_no']} | {status}")
+    for warning in result.warnings:
+        print('WARNING |', warning)
+    relevant = [r for r in rows if _in_scope(cfg, r)]
+    print(f'In scope after parsing: {len(relevant)} | '
+          f'matched: {sum("detail" in r["raw_payload"] for r in relevant)}')
+    print('INCOMPLETE' if missing else 'PASS',
+          f'| {len(rows) - missing}/{len(rows)} live WA detail pages matched')
+    return int(bool(missing))
+
+
 def _check_weekly(cfg, db):
     """Check one public listing and read stored dates. No form, detail or write."""
     print(f'WA weekly preview | configured mode={_mode()} | read only', flush=True)
@@ -738,8 +894,10 @@ def _main():
     from app.db import Database
     from app.errors import safe_error
 
-    parser = argparse.ArgumentParser(description='Check or fill verified WA release dates only')
+    parser = argparse.ArgumentParser(description='Check WA details and release dates or repair verified dates')
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--check-details', action='store_true',
+                      help='Check live WA public detail pages, without MySQL or date searches')
     mode.add_argument('--check-weekly', action='store_true',
                       help='Read current WA window and stored release evidence without writing')
     mode.add_argument('--check-release', action='store_true',
@@ -753,6 +911,8 @@ def _main():
     db = None
     try:
         cfg = settings()
+        if args.check_details:
+            return _check_details(cfg)
         if args.check_release:
             return _check_release(cfg)
         if args.check_weekly:
