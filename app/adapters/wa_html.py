@@ -1,13 +1,17 @@
 """Tenders WA weekly notices with Perth release dates and optional public details.
 
-Submit the public Release Date form in its own session, one Perth day at a time.
-Use --check-release for a read-only live check without cached database dates. A weekly
-window, a document version and a first-seen timestamp cannot date a notice.
+WA_RELEASE_MODE=auto also checks the public one-day form when dates are missing.
+WA_RELEASE_MODE=weekly uses only public GET listings and detail pages.
+Only an explicit date or a unique intersection of official Release Date ranges
+can date a listing. Never use document dates or collection timestamps.
+--check-weekly previews evidence from today's listing and saved WA rows.
+--check-release tests the direct form independently, without cached dates.
 For a verified missing date, run python -m app.adapters.wa_html --help.
 The manual repair is never invoked by scheduled collection.
 """
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
+import os
 import re
 import time as clock
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
@@ -126,6 +130,67 @@ def _release_window(soup):
     if not 0 <= (days[1] - days[0]).days < MAX_RELEASE_DAYS:
         return None
     return tuple(days)
+
+
+def _mode():
+    value = os.getenv('WA_RELEASE_MODE', 'auto').strip().lower()
+    if value not in ('auto', 'weekly'):
+        raise FetchError('WA_RELEASE_MODE must be auto or weekly')
+    return value
+
+
+def _weekly_window(listing):
+    """Accept only a current, complete Perth New This Week filter."""
+    if len(listing.select('form#searchCriteriaForm')) != 1:
+        return None
+    selected = listing.select('form#searchCriteriaForm select[name="state"] option[selected]')
+    if len(selected) != 1 or selected[0].get('value') != 'Open':
+        return None
+    bounds = _release_window(listing)
+    if (not bounds or bounds[1] != datetime.now(ZoneInfo(ZONE)).date()
+            or (bounds[1] - bounds[0]).days != MAX_RELEASE_DAYS - 1):
+        return None
+    return bounds
+
+
+def _weekly_evidence(row, bounds, prior):
+    """Store at most two positive observations for this exact WA notice.
+
+    Each appearance proves that the release day lies within the displayed
+    inclusive date range. The first and latest weekly ranges are sufficient.
+    No inference from disappearance, first-seen time or a lone date range.
+    """
+    fields = row['raw_payload']
+    if row.get('published_at') or not bounds:
+        if isinstance(prior, dict):
+            fields['wa_release_evidence'] = prior
+        return
+    lo, hi = bounds
+    identity = [row['external_id'], row['reference_no'], row['organisation'], row['title']]
+    current = [lo.isoformat(), hi.isoformat()]
+    evidence = {'identity': identity, 'first': current, 'latest': current}
+    fields['wa_release_evidence'] = evidence
+    if not isinstance(prior, dict) or prior.get('identity') != identity:
+        return
+    try:
+        first, last = prior['first'], prior['latest']
+        if not all(isinstance(pair, list) and len(pair) == 2 for pair in (first, last)):
+            return
+        a, b = map(date.fromisoformat, first)
+        c, d = map(date.fromisoformat, last)
+    except (KeyError, ValueError, TypeError):
+        return
+    span = timedelta(days=MAX_RELEASE_DAYS - 1)
+    if b - a != span or d - c != span or not a <= c <= lo <= b:
+        return
+    evidence['first'] = first
+    if lo != b:
+        return
+    closing = date_parts(row['closing_at'], ZONE)[1]
+    if closing is None or lo > closing:
+        return
+    row['published_at'] = lo.isoformat()
+    fields['published_origin'] = 'WA overlapping weekly release filters'
 
 
 def _day_url(day):
@@ -366,6 +431,7 @@ class WAHTMLAdapter(Adapter):
     def collect(self, cfg, client_factory=FeedClient, capture=None, validators=None):
         # Always refresh the rolling search, even when yesterday's listing had an ETag.
         result = FeedResult()
+        direct = _mode() == 'auto'
         with client_factory(cfg, self.source) as client:
             response = client.get(WA_URL, self.accept)
             if response.url.split('?', 1)[0] != SEARCH_BASE:
@@ -385,8 +451,13 @@ class WAHTMLAdapter(Adapter):
             cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - DETAIL_REFRESH
             pending = []
             saved_days = {}
+            bounds = _weekly_window(listing)
+            if not bounds and not direct:
+                result.warnings.append('WA weekly release filter missing or stale. No range evidence added.')
             for row in result.records:
                 checked, detail = cache.get(row['external_id'], (None, None))
+                detail = dict(detail or {})
+                prior = detail.pop('_weekly_evidence', None)
                 if detail and detail.get('published_at'):
                     value = detail['published_at']
                     saved_day = date_parts(value, ZONE)[1]
@@ -394,13 +465,14 @@ class WAHTMLAdapter(Adapter):
                         saved_days[_key(row)] = saved_day
                         row['published_at'] = value
                         row['raw_payload']['published_origin'] = detail.get('published_origin', 'WA detail')
+                _weekly_evidence(row, bounds, prior)
                 if detail and 'unspsc' in detail:
                     row['raw_payload']['detail'] = detail
                     if checked:
                         row['raw_payload']['detail_checked_at'] = checked.isoformat()
                 if not checked or checked <= cutoff:
                     pending.append((checked or datetime.min, row))
-            window = _release_window(listing)
+            window = _release_window(listing) if direct else None
             searched = bool(window and any(_needs_release_date(cfg, row) for row in result.records))
             if searched and not _release_dates(client, cfg, self.accept, result, window, listing):
                 pending.clear()
@@ -428,6 +500,15 @@ class WAHTMLAdapter(Adapter):
                 # A conflicting refreshed detail must not silently move an existing
                 # release day or change its retention cutoff.
                 previous = saved_days.get(_key(row))
+                if (not previous and row['raw_payload'].get('published_origin')
+                        == 'WA overlapping weekly release filters' and detail.get('published_at')
+                        and date_parts(detail['published_at'], ZONE)[1] != date_parts(row['published_at'], ZONE)[1]):
+                    # Do not make a retention decision on conflicting evidence.
+                    row.pop('published_at', None)
+                    row['raw_payload'].pop('published_origin', None)
+                    row['raw_payload'].pop('wa_release_evidence', None)
+                    detail['published_at'] = None
+                    result.warnings.append(f"WA conflicting release evidence for {row['external_id']}.")
                 if (previous and detail.get('published_at')
                         and date_parts(detail['published_at'], ZONE)[1] != previous):
                     result.warnings.append(
@@ -479,6 +560,10 @@ def saved_details(db, ids):
                 if value:
                     detail['published_at'] = value
                     detail['published_origin'] = fields.get('published_origin', 'WA detail')
+                evidence = fields.get('wa_release_evidence')
+                if isinstance(evidence, dict):
+                    # Private cache key is removed before merging public details.
+                    detail['_weekly_evidence'] = evidence
                 if not detail:
                     continue
                 try:
@@ -566,6 +651,52 @@ def _verified_dates(db, specs, *, apply=False):
     return report
 
 
+def _check_weekly(cfg, db):
+    """Check one public listing and read stored dates. No form, detail or write."""
+    print(f'WA weekly preview | configured mode={_mode()} | read only', flush=True)
+    with FeedClient(cfg, cfg.sources['wa_tenders']) as client:
+        response = client.get(WA_URL, WAHTMLAdapter.accept)
+    if response.url.split('?', 1)[0] != SEARCH_BASE:
+        raise FetchError('WA redirected away from the tender search')
+    listing = BeautifulSoup(response.body, 'html.parser')
+    bounds = _weekly_window(listing)
+    if not bounds:
+        raise FetchError('WA weekly release filter missing or stale')
+    rows = _listing_rows(listing)
+    if len(rows) > cfg.max_records:
+        raise FetchError('WA record limit exceeded')
+    print(f'GET 200 | {bounds[0]} through {bounds[1]} Perth | notices={len(rows)}')
+    cache = saved_details(db, [r['external_id'] for r in rows])
+    saved = resolved = pending = 0
+    for row in rows:
+        _, detail = cache.get(row['external_id'], (None, None))
+        detail = dict(detail or {})
+        prior = detail.pop('_weekly_evidence', None)
+        if 'unspsc' in detail:
+            row['raw_payload']['detail'] = detail
+            _merge_details([row])
+        if not _in_scope(cfg, row):
+            continue
+        day = date_parts(detail.get('published_at'), ZONE)[1]
+        if day is not None:
+            saved += 1
+            print(row['reference_no'], '| saved', day)
+            continue
+        _weekly_evidence(row, bounds, prior)
+        if row.get('published_at'):
+            resolved += 1
+            print(row['reference_no'], '| new overlap', row['published_at'])
+        else:
+            pending += 1
+            print(row['reference_no'], '| pending')
+    print(f'Listing scope | saved={saved} newly_resolved={resolved} pending={pending}')
+    print('Preview only. No dates or observations saved.')
+    if not rows:
+        print('No current listings to check.')
+        return 1
+    return int(bool(pending))
+
+
 def _check_release(cfg):
     """Exercise the live release search even if all saved rows already have dates."""
     print('WA release check | read only | no database, cached dates or detail pages', flush=True)
@@ -609,19 +740,24 @@ def _main():
 
     parser = argparse.ArgumentParser(description='Check or fill verified WA release dates only')
     mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--check-weekly', action='store_true',
+                      help='Read current WA window and stored release evidence without writing')
     mode.add_argument('--check-release', action='store_true',
                       help='Live WA opening-date test without database access')
     mode.add_argument('--verified', action='append', nargs=4,
                         metavar=('WA_ID', 'REFERENCE', 'RELEASE', 'CLOSING'))
     parser.add_argument('--apply', action='store_true', help='Commit all checked dates in one transaction')
     args = parser.parse_args()
-    if args.check_release and args.apply:
+    if args.apply and not args.verified:
         parser.error('--apply requires --verified')
     db = None
     try:
         cfg = settings()
         if args.check_release:
             return _check_release(cfg)
+        if args.check_weekly:
+            db = Database(cfg)
+            return _check_weekly(cfg, db)
         if cfg.database_url.get_backend_name() != 'mysql':
             raise _RepairError('Expected the configured MySQL database.')
         db = Database(cfg)
