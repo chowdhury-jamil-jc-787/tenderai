@@ -1,7 +1,8 @@
 """TenderMate public tender reader. Install beside local_tenders.py and app/.
 
     python live_tenders.py --check-direct           # offline, synthetic data
-    python live_tenders.py --check-access           # HTTPS, counts only, no database
+    python live_tenders.py --check-access           # HTTPS using environment settings only
+    python live_tenders.py --check-worker-access --source aus  # HTTPS with saved settings
     python live_tenders.py --direct                 # in-memory Flask preview
     python live_tenders.py --direct --source aus    # or vic
     python live_tenders.py --browser                # existing browser preview
@@ -15,6 +16,8 @@ the other is still attempted, successful inserts remain and exit status is 1.
 Do not use --save as a second scheduler. Use DirectSource with collector.collect
 for the worker so the existing source leases, retry delays and history apply.
 No automatic transport switching, account login, challenge handling or mail.
+The worker access check reads the configured database without changing notices,
+leases, job history or the schedule. It does not start a second worker.
 """
 from __future__ import annotations
 
@@ -399,12 +402,15 @@ class _DocumentClient(FeedClient):
         types = (("application/rss+xml", "application/xml", "text/xml") if rss
                  else ("text/html", "application/xhtml+xml"))
         def inspect_headers(response):
-            # Runs before httpx reads a body and before FeedClient could follow a redirect.
+            # Reject redirects and wrong document types before parsing any listing.
             status = response.status_code
             print(f"{label} | HTTP {status}", flush=True)
             if status != 200 or response.headers.get("cf-mitigated", "").lower() == "challenge":
                 raise _access_error(label, response)
             mime = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+            if rss and mime in {"text/html", "application/xhtml+xml"}:
+                raise FetchError("AusTender returned HTTP 200 with HTML instead of RSS. "
+                                 "The feed could not be verified.")
             if mime not in types:
                 raise FetchError(f"{label} returned an unexpected document type.")
             length = response.headers.get("content-length", "")
@@ -539,10 +545,10 @@ class DirectSource:
         return result
 
 
-def direct_preview(cfg, source_id):
-    """Read a single public source and return a count-only CLI probe result."""
+def direct_preview(cfg, source_id, *, db=None):
+    """Read one listing. An optional worker database supplies previous details only."""
     cfg = replace(cfg, geo_checks_per_run=0, electrical_ingest=True)
-    result = DirectSource(collector.source_for(cfg, source_id)).collect(cfg)
+    result = DirectSource(collector.source_for(cfg, source_id), db).collect(cfg)
     with redirect_stdout(io.StringIO()):
         prepared = local.prepare_import(cfg, {source_id: result.records}, now()) if result.records else {}
     return dict(source_id=source_id, received=len(result.records), eligible=len(prepared.get(source_id, {})),
@@ -581,7 +587,10 @@ def args_for_cli():
     checks.add_argument("--check-db", action="store_true", help="Read current opening counts and titles")
     checks.add_argument("--check-browser", action="store_true", help="Offline browser smoke test")
     checks.add_argument("--check-direct", action="store_true", help="Offline RSS and Victoria parser checks")
-    checks.add_argument("--check-access", action="store_true", help="Live direct probes without database access")
+    checks.add_argument("--check-access", action="store_true",
+                        help="Probe with environment settings only, without database access")
+    checks.add_argument("--check-worker-access", action="store_true",
+                        help="Probe using the worker's saved settings and existing details (read only)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--direct", action="store_true", help="Use direct HTTPS (default on Linux)")
     mode.add_argument("--browser", action="store_true", help="Use the existing public browser reader")
@@ -594,23 +603,48 @@ def args_for_cli():
     if (args.check_db or args.check_browser or args.check_direct) and (
             files or args.source or args.direct or args.browser or args.save):
         parser.error("Run each offline or database check on its own.")
-    if args.check_access and (files or args.save or args.browser):
-        parser.error("--check-access uses direct HTTPS and cannot save notices.")
+    if (args.check_access or args.check_worker_access) and (files or args.save or args.browser):
+        parser.error("Access checks use direct HTTPS and cannot save notices or read files.")
     if files and (args.direct or args.browser or args.source):
         parser.error("Choose saved files or live collection, not both.")
     return args
 
 
-def _probes(cfg, selected):
+def _probes(cfg, selected, *, db=None):
     failed = False
     for sid in selected:
         try:
-            report = direct_preview(cfg, sid)
+            report = direct_preview(cfg, sid, db=db)
         except Exception as exc:
             failed = True
             report = dict(source_id=sid, error=safe_error(exc), database_changes=False)
+            if isinstance(exc, FetchError):
+                # app.http labels explicit refusal messages without logging provider HTML.
+                reason = re.search(r"\bdenial=([a-z-]+)\b", report["error"])
+                if reason and reason[1] in {"country-restriction", "verification-required",
+                                            "access-denied", "request-blocked", "unspecified"}:
+                    report["denial"] = reason[1]
+                if exc.retry_after is not None:
+                    report["retry_after_seconds"] = exc.retry_after
         print(json.dumps(report, indent=2), flush=True)
     return int(failed)
+
+
+def check_worker_access(base, selected):
+    """Apply the same database overrides as the scheduler before validating each source."""
+    db = Database(base)
+    try:
+        # Never initialize a schema or fall back to .env on a database failure.
+        cfg = settings_service.effective_config(db, base)
+        print("READ ONLY | worker settings | direct HTTPS | no job or schedule changes", flush=True)
+        for sid in selected:
+            initial = base.sources.get(sid)
+            effective = cfg.sources.get(sid)
+            print(f"{local.LABEL[sid]} | environment enabled={bool(initial and initial.enabled)}"
+                  f" | worker enabled={bool(effective and effective.enabled)}", flush=True)
+        return _probes(cfg, selected, db=db)
+    finally:
+        db.engine.dispose()
 
 
 def _batch(cfg, sid, files, direct, db):
@@ -650,10 +684,14 @@ def main():
         return 0
     files = {sid: path for sid, path in ((AUS, args.aus), (VIC, args.vic)) if path}
     selected = list(files) or ([{"aus": AUS, "vic": VIC}[args.source]] if args.source else list(URLS))
+    if args.check_worker_access:
+        # Read production settings before any isolated preview database is selected.
+        return check_worker_access(Settings.load(), selected)
     if not args.save:
         os.environ["DATABASE_URL"] = "sqlite:///:memory:"
     cfg = Settings.load()
     if args.check_access:
+        print("Environment settings only | use --check-worker-access for saved overrides", flush=True)
         return _probes(cfg, selected)
     direct = not files and (args.direct or (not args.browser and sys.platform.startswith("linux")))
     origin = "local_files" if files else ("direct_public_https" if direct else "local_public_browser")

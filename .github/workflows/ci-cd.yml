@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       check_only:
-        description: 'Check direct AusTender and Victoria access on the current VPS without deploying'
+        description: 'Check AusTender and Victoria using saved VPS worker settings without deploying'
         type: boolean
         required: false
         default: false
@@ -97,18 +97,23 @@ jobs:
           git ls-files --error-unmatch -- app/cli.py app/http.py app/adapters/local_brave.py app/adapters/vic_html.py live_tenders.py local_tenders.py
           python live_tenders.py --check-direct
           python - <<'PY'
+          import io
+          import json
           import os
           import secrets
+          import sys
+          from contextlib import redirect_stdout, redirect_stderr
           from dataclasses import replace
           from datetime import datetime, timedelta
           from unittest.mock import patch
+          import httpx
           from sqlalchemy import select
           from app import cli
           from app.config import Settings
           from app.db import Database
           from app.errors import FetchError
           from app.models import SourceState, Tender
-          from app.services import collector
+          from app.services import collector, settings_service
 
           live = cli.direct_reader()
           aus, vic = 'austender', 'vic_tenders'
@@ -167,8 +172,41 @@ jobs:
               with db.transaction() as session:
                   assert list(session.scalars(select(Tender.source_id))) == [vic]
                   assert session.get(SourceState, aus).next_fetch_at >= start + timedelta(hours=2)
-          db.engine.dispose()
           print('PASS: direct collection, separate results, 14:00 schedule and retry delays')
+
+          # The environment can disable AusTender while the saved worker override enables it.
+          # Exercise the actual CLI and HTTP response hooks with no external connections.
+          base = replace(cfg, sources={**cfg.sources, aus: replace(cfg.sources[aus], enabled=False)})
+          with db.transaction() as session:
+              settings_service.set_source(session, base, aus, {'enabled': True})
+          saved = settings_service.effective_config(db, base)
+          assert saved.sources[aus].enabled and not base.sources[aus].enabled
+          requests_seen = []
+          def refused(request):
+              requests_seen.append(str(request.url))
+              return httpx.Response(403, headers={'Retry-After': '7200'},
+                                    content=b'Request blocked. PRIVATE_TEST_BODY')
+
+          reader = live._DocumentClient
+          def offline_client(config, source):
+              return reader(config, source, transport=httpx.MockTransport(refused),
+                            resolver=lambda *a, **kw: [(2, 1, 6, '', ('93.184.216.34', 443))])
+
+          output = io.StringIO()
+          with (patch.object(sys, 'argv', ['live_tenders.py', '--check-worker-access', '--source', 'aus']),
+                patch.object(Settings, 'load', return_value=base),
+                patch.object(live, 'Database', return_value=db),
+                patch.object(live, '_DocumentClient', side_effect=offline_client),
+                patch('socket.getaddrinfo', side_effect=AssertionError('Unexpected network access')),
+                redirect_stdout(output), redirect_stderr(io.StringIO())):
+              result = live.main()
+          text = output.getvalue()
+          report = json.loads(text[text.rfind('\n{')+1:])
+          assert result == 1 and requests_seen == [live.URLS[aus]]
+          assert report['source_id'] == aus and report['database_changes'] is False
+          assert report['denial'] == 'request-blocked' and report['retry_after_seconds'] == 7200
+          assert 'PRIVATE_TEST_BODY' not in text
+          print('PASS: saved source override, read-only worker probe and safe 403 reporting')
           PY
 
       - name: Run automated tests
@@ -347,7 +385,7 @@ jobs:
           from app import cli
           from app.config import settings
           from app.db import Database
-          from app.models import SourceState, now
+          from app.models import FetchRun, SourceState, now
           from app.services import lifecycle, settings_service
 
           logging.disable(logging.CRITICAL)
@@ -370,7 +408,40 @@ jobs:
               return subprocess.run([sys.executable, '-m', 'app.cli', *args], stdout=subprocess.PIPE,
                                     stderr=subprocess.DEVNULL, text=True, errors='replace', timeout=timeout)
 
-          def check_portal(sid, name, source, state, owner):
+          def run_reader(sid):
+              selector = {'austender': 'aus', 'vic_tenders': 'vic'}[sid]
+              return subprocess.run(
+                  [sys.executable, 'live_tenders.py', '--check-worker-access', '--source', selector],
+                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, errors='replace', timeout=240)
+
+          # Only fixed messages may reach the summary, even when the portal returns HTML.
+          def refusal(reason):
+              labels = {
+                  'country-restriction': 'The response states a country restriction.',
+                  'request-blocked': 'The response says the request was blocked.',
+                  'verification-required': 'The portal requested verification.',
+                  'access-denied': 'The portal denied access without giving a specific reason.',
+                  'unspecified': 'The response gave no recognized reason.',
+              }
+              return labels.get(reason, '') if isinstance(reason, str) else ''
+
+          def collection_history(session, state):
+              if state is None or not state.last_success_at:
+                  return 'No successful feed collection recorded.'
+              history = f'Last successful collection {stamp(state.last_success_at)}.'
+              # The last full run can precede a later 304. Use its own timestamp
+              # for the write counts. Never treat a read-only probe as an import.
+              if state.last_success_run_id:
+                  run = session.get(FetchRun, state.last_success_run_id)
+                  if (run and run.source_id == state.id and run.status == 'succeeded'
+                          and run.finished_at and isinstance(run.result, dict)):
+                      counts = [run.result.get(key) for key in ('new', 'updated', 'unchanged')]
+                      if all(type(count) is int and count >= 0 for count in counts):
+                          history += (f' Database run #{run.id} at {stamp(run.finished_at)}'
+                                      f' — new {counts[0]}, updated {counts[1]}, unchanged {counts[2]}.')
+              return history
+
+          def check_portal(sid, name, source, state, owner, history):
               if not source or not source.enabled or owner != 'main':
                   line('SKIP', name, 'VPS collection is disabled or assigned elsewhere.')
                   return False
@@ -378,7 +449,6 @@ jobs:
                   line('FAIL', name, 'Missing source registration.')
                   return False
               at = now()
-              history = f'Last saved feed success {stamp(state.last_success_at)}.'
               if state.active_run_id is not None:
                   active = state.lease_until and state.lease_until > at
                   line('WAIT', name, ('Worker is collecting. ' if active else 'Pending worker lease recovery. ') + history)
@@ -387,20 +457,42 @@ jobs:
                   code = re.search(r'\bHTTP ([0-9]{3})\b', state.last_error or '')
                   reason = 'Last attempt HTTP ' + code[1] if code else (
                       'Previous fetch failed' if state.last_error else 'Collection interval active')
+                  denial = re.search(r'\bdenial=([a-z-]+)\b', state.last_error or '')
+                  if denial and code and code[1] == '403':
+                      detail = refusal(denial[1])
+                      if detail:
+                          reason += '. ' + detail.rstrip('.')
                   line('WAIT', name, f'{reason}. No probe before {stamp(state.next_fetch_at)}. {history}')
                   return False
 
-              probe = run_cli('probe', sid, '--direct', timeout=240)
+              probe = run_reader(sid)
               label = re.escape(name)
               statuses = re.findall(rf'^{label} \| HTTP ([0-9]{{3}})$', probe.stdout, re.M)
               http = 'HTTP ' + statuses[-1] if statuses else 'no HTTP status'
-              if probe.returncode:
-                  line('FAIL', name, f'Direct probe failed ({http}). {history}')
+              # Ignore arbitrary output and use only the selected source's final JSON object.
+              try:
+                  data = json.loads(probe.stdout[probe.stdout.rfind('\n{')+1:])
+              except ValueError:
+                  data = None
+              if (not isinstance(data, dict) or data.get('source_id') != sid
+                      or data.get('database_changes') is not False):
+                  line('FAIL', name, f'Worker probe returned an invalid result ({http}). {history}')
                   return False
-              # Parse only the final count report. Do not expose arbitrary source output.
-              data = json.loads(probe.stdout[probe.stdout.rfind('\n{')+1:])
-              if (data.get('source_id') != sid or data.get('database_changes') is not False
-                      or not statuses or any(code != '200' for code in statuses)
+              override = re.search(rf'^{label} \| environment enabled=False \| worker enabled=True$',
+                                   probe.stdout, re.M)
+              if override:
+                  history = 'Enabled by saved worker settings. ' + history
+              if probe.returncode:
+                  info = refusal(data.get('denial')) if http == 'HTTP 403' else ''
+                  wait = data.get('retry_after_seconds')
+                  if type(wait) is int and 0 <= wait <= 31536000:
+                      info += f' Provider Retry-After: {wait} seconds.'
+                  if http == 'HTTP 200':
+                      info = 'The response did not pass feed validation.'
+                  line('FAIL', name, ' '.join(filter(None, (
+                      f'Direct probe failed ({http}).', info.strip(), history))))
+                  return False
+              if ('error' in data or not statuses or any(code != '200' for code in statuses)
                       or type(data.get('received')) is not int or type(data.get('eligible')) is not int
                       or not 0 <= data['eligible'] <= data['received']
                       or not isinstance(data.get('warnings'), list)):
@@ -447,9 +539,10 @@ jobs:
                           # Read again immediately before each probe. A worker may have just started.
                           with db.transaction() as session:
                               state = session.get(SourceState, sid)
+                              history = collection_history(session, state)
                               if state:
                                   session.expunge(state)
-                          if not check_portal(sid, name, cfg.sources.get(sid), state, owner):
+                          if not check_portal(sid, name, cfg.sources.get(sid), state, owner, history):
                               portal_failure = True
                       except Exception:
                           line('FAIL', name, 'Portal check timed out or returned an invalid result.')
@@ -757,7 +850,7 @@ jobs:
           from app.models_v2 import AppSetting
           from app.services.settings_service import effective_config
           from app import cli
-          from live_tenders import AUS, VIC, URLS
+          from live_tenders import AUS, VIC, URLS, check_worker_access
 
           try:
               cfg = settings()
@@ -774,6 +867,8 @@ jobs:
               raise SystemExit(f'Cannot read the VPS settings ({type(exc).__name__}). Check the private ENV_FILE and database access.') from None
 
           cli.direct_reader()
+          if not callable(check_worker_access):
+              raise SystemExit('The staged live_tenders.py lacks the worker access check.')
           problems = []
           for sid, fmt in ((AUS, 'rss'), (VIC, 'vic_html')):
               source = cfg.sources.get(sid)
@@ -1067,7 +1162,7 @@ jobs:
             echo "Deployed $GITHUB_SHA to https://tenderai.ampecportal.com"
             echo
             echo "Both offline parsers and the worker schedule check passed."
-            echo "The following live probes are read-only. The VPS worker saves scheduled collections."
+            echo "Probes use saved VPS worker settings. Database counts come from completed collection jobs."
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 

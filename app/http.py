@@ -1,4 +1,5 @@
 """Bounded HTTPS GET requests for trusted, operator-configured feed endpoints."""
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -12,6 +13,37 @@ from app.config import https_host
 from app.errors import FetchError
 
 log = logging.getLogger(__name__)
+
+_AUS_HOST = "www.tenders.gov.au"
+_AUS_RSS = "/public_data/rss/rss.xml"
+_APP_DEFAULTS = {"TenderAPI/1.0", "TECTenderAPI/2.0"}
+_AUS_AGENT = "TenderMate/1.0 (public tender feed reader)"
+
+
+def _denial_reason(response, limit):
+    """Return only a fixed label. Never pass portal content to logs or jobs."""
+    if response.headers.get("cf-mitigated", "").lower() == "challenge":
+        return "verification-required"
+    # A refusal must stay a 403 even if its body is absent or malformed.
+    # Do not decompress or load an entire error response for diagnostics.
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        return "unspecified"
+    try:
+        if response.is_stream_consumed:
+            prefix = response.content[:limit]
+        else:
+            prefix = next(response.iter_raw(chunk_size=limit), b"")
+    except (httpx.HTTPError, httpx.StreamError):
+        return "unspecified"
+    text = b" ".join(prefix.lower().split())
+    if b"configured to block access from your country" in text:
+        return "country-restriction"
+    if b"request blocked" in text:
+        return "request-blocked"
+    if b"access denied" in text or b"accessdenied" in text:
+        return "access-denied"
+    return "unspecified"
+
 
 @dataclass(frozen=True)
 class Response:
@@ -33,6 +65,7 @@ def retry_after(value):
             return max(0, int((d-datetime.now(timezone.utc)).total_seconds())+1)
         except (ValueError, TypeError, OverflowError, AttributeError):
             return None
+
 
 class FeedClient:
     def __init__(self, cfg, source, transport=None, resolver=socket.getaddrinfo):
@@ -73,6 +106,40 @@ class FeedClient:
         except (ValueError, socket.gaierror, httpx.InvalidURL):
             raise FetchError('Invalid source URL or DNS resolution failed') from None
 
+    @contextmanager
+    def _stream(self, target, headers):
+        """Preserve the direct reader's status checks and provider request IDs."""
+        is_aus = self.source.id == "austender" and target.host == _AUS_HOST
+        if is_aus and self.cfg.user_agent in _APP_DEFAULTS:
+            # Keep any operator-supplied identity. Identify the default reader
+            # consistently on the public listing and its detail pages.
+            headers["User-Agent"] = _AUS_AGENT
+
+        reason = None
+
+        def observe_denial(response):
+            nonlocal reason
+            if response.status_code == 403:
+                reason = _denial_reason(response, min(8192, self.cfg.max_bytes))
+
+        # The portal adapter installs its own response hook and raises before
+        # stream() returns. Inspect only this feed's refusals before that hook.
+        observe = is_aus and target.path == _AUS_RSS
+        hooks = self.client.event_hooks["response"]
+        if observe:
+            hooks.insert(0, observe_denial)
+        try:
+            timeout = min(self.cfg.http_timeout, self.remaining())
+            with self.client.stream("GET", target, headers=headers, timeout=timeout) as response:
+                yield response
+        except FetchError as exc:
+            if reason is None:
+                raise
+            raise FetchError(f"{exc} denial={reason}", exc.retry_after) from None
+        finally:
+            if observe:
+                hooks.remove(observe_denial)
+
     def get(self, url, accept, validators=None):
         seen = set()
         for hop in range(6):
@@ -87,7 +154,10 @@ class FeedClient:
                 time.sleep(pause)
             self.last_request = time.monotonic()
             try:
-                with self.client.stream('GET',target,headers={'Accept':accept, **(validators or {} if hop == 0 else {})},timeout=min(self.cfg.http_timeout,self.remaining())) as response:
+                headers = {'Accept': accept}
+                if validators and hop == 0:
+                    headers.update(validators)
+                with self._stream(target, headers) as response:
                     self.remaining()
                     status = response.status_code
                     if status in {301,302,303,307,308}:
