@@ -1,6 +1,7 @@
 """Tenders WA weekly notices with Perth release dates and optional public details.
 
-Use the public Release Date search one calendar day at a time. A weekly
+Submit the public Release Date form in its own session, one Perth day at a time.
+Use --check-release for a read-only live check without cached database dates. A weekly
 window, a document version and a first-seen timestamp cannot date a notice.
 For a verified missing date, run python -m app.adapters.wa_html --help.
 The manual repair is never invoked by scheduled collection.
@@ -8,14 +9,16 @@ The manual repair is never invoked by scheduled collection.
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 import re
+import time as clock
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
+import httpx
 from bs4 import BeautifulSoup
 
 from app.adapters.base import Adapter, FeedResult
 from app.config import WA_HOST, WA_URL
 from app.errors import FetchError
-from app.http import FeedClient
+from app.http import FeedClient, retry_after
 from app.normalization import date_parts, iso
 
 ZONE = 'Australia/Perth'
@@ -137,7 +140,78 @@ def _key(row):
     return row['external_id'], row['reference_no']
 
 
-def _release_dates(client, cfg, accept, result, window):
+def _form_target(page):
+    """Use only the official public search action, never an arbitrary form URL."""
+    forms = page.select('form#searchCriteriaForm')
+    if len(forms) != 1:
+        raise FetchError('Missing or ambiguous WA search form')
+    form = forms[0]
+    method = form.get('method', 'get').strip().lower()
+    try:
+        target = urlsplit(urljoin(SEARCH_BASE, form.get('action', '')))
+        params = parse_qs(target.query, keep_blank_values=True, max_num_fields=16)
+    except (ValueError, TypeError):
+        raise FetchError('Invalid WA search action') from None
+    if target._replace(query='', fragment='').geturl() != SEARCH_BASE or target.fragment:
+        raise FetchError('Unexpected WA search destination')
+    if method == 'get' and 'CSRFNONCE' not in params:
+        return None  # Older public forms without a session token.
+    tokens = params.get('CSRFNONCE', [])
+    if method != 'post' or len(tokens) != 1 or not re.fullmatch('[a-zA-Z0-9_-]{16,128}', tokens[0]):
+        raise FetchError('WA search form or session token unavailable')
+    # Rebuild from constants. Never store the temporary action with a tender.
+    return SEARCH_BASE + '?' + urlencode({
+        'CSRFNONCE': tokens[0], 'noreset': 'yes', 'action': 'do-advanced-tender-search',
+    })
+
+
+def _post_day(client, cfg, accept, target, day):
+    """The public form is a read-only search. Keep cookies in this FeedClient only."""
+    url = client.validate(target)
+    value = day.strftime('%d/%m/%Y')
+    fields = {
+        'action': 'do-advanced-tender-search', 'state': 'Open',
+        'openingDateFromString': value, 'openingDateToString': value,
+        'viaSearchButton': 'true', 'type': 'Any', 'workType': 'any',
+        'app': '2', 'dcsp': '2', 'groupBy': 'None', 'anyWord': 'exactMatch',
+    }
+    headers = {'Accept': accept, 'Origin': 'https://' + WA_HOST, 'Referer': WA_URL}
+    # Keep the shared deadline and request spacing, even across GET/POST changes.
+    if client.last_request is not None:
+        delay = max(1.25, cfg.delay_ms / 1000)
+        wait = max(0, client.last_request + delay - clock.monotonic())
+        if wait >= client.remaining():
+            raise FetchError('Fetch budget exceeded')
+        clock.sleep(wait)
+    client.last_request = clock.monotonic()
+    try:
+        with client.client.stream('POST', url, data=fields, headers=headers,
+                                  follow_redirects=False,
+                                  timeout=min(cfg.http_timeout, client.remaining())) as response:
+            client.remaining()
+            if response.status_code != 200:
+                raise FetchError(f'WA release form HTTP {response.status_code}',
+                                 retry_after(response.headers.get('retry-after')))
+            media = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+            if media not in ('text/html', 'application/xhtml+xml'):
+                raise FetchError('WA release search did not return HTML')
+            size = response.headers.get('content-length', '')
+            if size.isdigit() and (len(size) > 18 or int(size) > cfg.max_bytes):
+                raise FetchError('WA release search exceeded byte limit')
+            body = bytearray()
+            for chunk in response.iter_bytes(chunk_size=65536):
+                client.remaining()
+                if len(body) + len(chunk) > cfg.max_bytes:
+                    raise FetchError('WA release search exceeded byte limit')
+                body.extend(chunk)
+            client.remaining()
+            return bytes(body)
+    except httpx.HTTPError as exc:
+        # Do not put a session URL, cookie or portal body in job history.
+        raise FetchError(f'WA search network error ({type(exc).__name__})') from None
+
+
+def _release_dates(client, cfg, accept, result, window, listing):
     """Return False on network refusal so optional detail requests stop as well."""
     if not window:
         return True
@@ -147,6 +221,8 @@ def _release_dates(client, cfg, accept, result, window):
         return True
     matches = {}
     can_continue = True
+    page = listing
+    using_post = None
     for index in range((last - first).days + 1):
         # New notices usually appear in the last one or two Perth days.
         # Keep confirmed matches even if an older search becomes unavailable.
@@ -159,15 +235,28 @@ def _release_dates(client, cfg, accept, result, window):
                 result.warnings.append('WA release search stopped at the fetch time budget.')
                 can_continue = False
                 break
-            response = client.get(_day_url(day), accept)
+            target = _form_target(page)
+            if using_post is None:
+                using_post = target is not None
+            if using_post != (target is not None):
+                raise FetchError('WA search form changed during collection')
+            if target is None:
+                response = client.get(_day_url(day), accept)
+                if response.url.split('?', 1)[0] != SEARCH_BASE:
+                    raise FetchError('WA redirected away from the release search')
+                body = response.body
+            else:
+                body = _post_day(client, cfg, accept, target, day)
         except FetchError as exc:
             result.warnings.append(f'WA release search stopped on {day}: {exc}')
             can_continue = False
             break
         result.pages += 1
-        page = BeautifulSoup(response.body, 'html.parser')
-        if (response.url.split('?', 1)[0] != SEARCH_BASE or _release_window(page) != (day, day)):
+        # Read the next form from the response so rotating tokens remain valid.
+        page = BeautifulSoup(body, 'html.parser')
+        if _release_window(page) != (day, day):
             result.warnings.append(f'WA did not confirm the requested release date {day}.')
+            can_continue = False
             break
         try:
             daily = _listing_rows(page)
@@ -186,17 +275,21 @@ def _release_dates(client, cfg, accept, result, window):
             result.warnings.append(f'WA conflicting release dates for notice {key[0]}.')
             continue
         row['published_at'] = next(iter(days)).isoformat()
-        row['raw_payload']['published_origin'] = 'WA single-day release search'
+        row['raw_payload']['published_origin'] = (
+            'WA single-day release form' if using_post else 'WA single-day release search'
+        )
     return can_continue
 
 
-def _needs_release_date(cfg, row):
+def _in_scope(cfg, row):
     """Check the same electrical scope used by the collector."""
     from types import SimpleNamespace
     from app.services.filters import electrical_match
-    return not row.get('published_at') and (
-        not cfg.electrical_ingest or electrical_match(row, SimpleNamespace(categories=()))
-    )
+    return not cfg.electrical_ingest or electrical_match(row, SimpleNamespace(categories=()))
+
+
+def _needs_release_date(cfg, row):
+    return not row.get('published_at') and _in_scope(cfg, row)
 
 
 def parse_detail(body, reference):
@@ -275,7 +368,7 @@ class WAHTMLAdapter(Adapter):
         result = FeedResult()
         with client_factory(cfg, self.source) as client:
             response = client.get(WA_URL, self.accept)
-            if urlsplit(response.url).path != urlsplit(WA_URL).path:
+            if response.url.split('?', 1)[0] != SEARCH_BASE:
                 raise FetchError('WA redirected away from the tender search')
             listing = BeautifulSoup(response.body, 'html.parser')
             result.records = _listing_rows(listing)
@@ -291,11 +384,14 @@ class WAHTMLAdapter(Adapter):
             cache = self.load_details([r['external_id'] for r in result.records]) if self.load_details else {}
             cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - DETAIL_REFRESH
             pending = []
+            saved_days = {}
             for row in result.records:
                 checked, detail = cache.get(row['external_id'], (None, None))
                 if detail and detail.get('published_at'):
                     value = detail['published_at']
-                    if date_parts(value, ZONE)[1] is not None:
+                    saved_day = date_parts(value, ZONE)[1]
+                    if saved_day is not None:
+                        saved_days[_key(row)] = saved_day
                         row['published_at'] = value
                         row['raw_payload']['published_origin'] = detail.get('published_origin', 'WA detail')
                 if detail and 'unspsc' in detail:
@@ -306,10 +402,11 @@ class WAHTMLAdapter(Adapter):
                     pending.append((checked or datetime.min, row))
             window = _release_window(listing)
             searched = bool(window and any(_needs_release_date(cfg, row) for row in result.records))
-            if searched and not _release_dates(client, cfg, self.accept, result, window):
+            if searched and not _release_dates(client, cfg, self.accept, result, window, listing):
                 pending.clear()
             details_available = True
-            pending.sort(key=lambda pair: pair[0])
+            # Spend the remaining time on likely electrical notices first.
+            pending.sort(key=lambda pair: (not _in_scope(cfg, pair[1]), pair[0]))
             # Keep a valid listing usable even if an optional detail page is unavailable.
             for _, row in pending[:MAX_DETAIL_REQUESTS]:
                 try:
@@ -328,6 +425,15 @@ class WAHTMLAdapter(Adapter):
                 except FetchError as exc:
                     result.warnings.append(f"WA detail {row['external_id']} skipped: {exc}")
                     continue
+                # A conflicting refreshed detail must not silently move an existing
+                # release day or change its retention cutoff.
+                previous = saved_days.get(_key(row))
+                if (previous and detail.get('published_at')
+                        and date_parts(detail['published_at'], ZONE)[1] != previous):
+                    result.warnings.append(
+                        f"WA detail conflicts with saved release date for {row['external_id']}. Kept saved date."
+                    )
+                    detail['published_at'] = None
                 row['raw_payload'].update(detail=detail, detail_checked_at=datetime.now(
                     timezone.utc).replace(tzinfo=None).isoformat())
 
@@ -335,7 +441,7 @@ class WAHTMLAdapter(Adapter):
             # An electrical category can be visible only in the detail table.
             if (window and not searched and details_available
                     and any(_needs_release_date(cfg, row) for row in result.records)):
-                _release_dates(client, cfg, self.accept, result, window)
+                _release_dates(client, cfg, self.accept, result, window, listing)
 
         if incomplete:
             result.warnings.append(f'{incomplete} WA notices have listing data only. Details pending.')
@@ -460,6 +566,41 @@ def _verified_dates(db, specs, *, apply=False):
     return report
 
 
+def _check_release(cfg):
+    """Exercise the live release search even if all saved rows already have dates."""
+    print('WA release check | read only | no database, cached dates or detail pages', flush=True)
+    source = cfg.sources['wa_tenders']
+    accept = WAHTMLAdapter.accept
+    with FeedClient(cfg, source) as client:
+        response = client.get(WA_URL, accept)
+        if response.url.split('?', 1)[0] != SEARCH_BASE:
+            raise FetchError('WA redirected away from the tender search')
+        listing = BeautifulSoup(response.body, 'html.parser')
+        window = _release_window(listing)
+        if not window:
+            raise FetchError('WA did not provide a valid weekly release window')
+        result = FeedResult(records=_listing_rows(listing), pages=1)
+        if not result.records:
+            print('No WA listings available to verify.')
+            return 1
+        if len(result.records) > cfg.max_records:
+            raise FetchError('WA record limit exceeded')
+        method = 'POST' if _form_target(listing) else 'GET'
+        print(f'WA {method} | {window[0]} through {window[1]} Perth', flush=True)
+        _release_dates(client, cfg, accept, result, window, listing)
+    dated = 0
+    for row in result.records:
+        value = row.get('published_at')
+        dated += int(bool(value))
+        if not value or _in_scope(cfg, row):
+            print(row['reference_no'], '|', value or 'unverified')
+    for warning in result.warnings:
+        print('WARNING |', warning)
+    passed = dated == len(result.records) and not result.warnings
+    print('PASS' if passed else 'INCOMPLETE', f'| {dated}/{len(result.records)} WA release dates verified')
+    return 0 if passed else 1
+
+
 def _main():
     import argparse
     from app.config import settings
@@ -467,13 +608,20 @@ def _main():
     from app.errors import safe_error
 
     parser = argparse.ArgumentParser(description='Check or fill verified WA release dates only')
-    parser.add_argument('--verified', action='append', nargs=4, required=True,
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--check-release', action='store_true',
+                      help='Live WA opening-date test without database access')
+    mode.add_argument('--verified', action='append', nargs=4,
                         metavar=('WA_ID', 'REFERENCE', 'RELEASE', 'CLOSING'))
     parser.add_argument('--apply', action='store_true', help='Commit all checked dates in one transaction')
     args = parser.parse_args()
+    if args.check_release and args.apply:
+        parser.error('--apply requires --verified')
     db = None
     try:
         cfg = settings()
+        if args.check_release:
+            return _check_release(cfg)
         if cfg.database_url.get_backend_name() != 'mysql':
             raise _RepairError('Expected the configured MySQL database.')
         db = Database(cfg)
