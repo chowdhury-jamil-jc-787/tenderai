@@ -266,3 +266,176 @@ def test_manual_missing_release_date_wa_and_audit(db,policy):
     assert item['total']==1 and item['results'][0]['title']=='Manual title'
     assert c.get(path,headers=h).json['result']['fetched_values']['title']=='New electrical title'
     assert c.get(path+'/history',headers=h).json['count']>=3
+
+
+# Public WA searches return Perth calendar dates. Keep these fixtures offline
+# so release-day matching and mobile filters can run on every deployment.
+_WA_NOTICES = (('71760', 'EMHS202616173'), ('71801', 'SMT2026276'))
+
+
+def _wa_search(rows, start=None, end=None):
+    form = ''
+    if start:
+        form = f"""<form id="searchCriteriaForm">
+        <input name="openingDateFromString" value="{start}">
+        <input name="openingDateToString" value="{end or start}"></form>"""
+    if not rows:
+        return (form + '<div class="searchResultsMessage">No results found.</div>').encode()
+    body = ''.join(f"""<tr><td>WA Agency</td><td>Electrical equipment</td>
+        <td><b>{ref}</b><span class="tenderState">Current</span><br>Request</td>
+        <td><a href="/watenders/tender/display/tender-details.action?id={key}&amp;CSRFNONCE=temporary">
+        Electrical works {ref}</a></td>
+        <td><span class="SUMMARY_CLOSINGDATE">1 Feb, 2027 2:30 PM</span></td></tr>"""
+        for key, ref in rows)
+    return (form + '<table id="tenderSearchResultsTable"><tbody>' + body + '</tbody></table>').encode()
+
+
+@pytest.fixture
+def wa_portal(monkeypatch):
+    """Serve a weekly search, per-day results and notices without release fields."""
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
+    from app.config import WA_URL
+    from app.errors import FetchError
+    from app.http import FeedClient, Response
+
+    portal = SimpleNamespace(
+        weekly=_wa_search(_WA_NOTICES, '13/12/2026', '20/12/2026'),
+        days={'14/12/2026': _wa_search(_WA_NOTICES[:1], '14/12/2026'),
+              '16/12/2026': _wa_search(_WA_NOTICES[1:], '16/12/2026')},
+        searches=[], details=[], refused=False, release_field='',
+    )
+
+    def get(self, url, accept, validators=None):
+        if url == WA_URL:
+            return Response(portal.weekly, url)
+        target = urlsplit(url)
+        assert target.scheme == 'https' and target.netloc == 'www.tenders.wa.gov.au'
+        query = parse_qs(target.query)
+        assert 'CSRFNONCE' not in query
+        if target.path == urlsplit(WA_URL).path:
+            assert query['action'] == ['do-advanced-tender-search']
+            assert query['state'] == ['Open']
+            day, = query['openingDateFromString']
+            assert query['openingDateToString'] == [day]
+            portal.searches.append(day)
+            if portal.refused:
+                raise FetchError('HTTP 403 (test)')
+            return Response(portal.days.get(day, _wa_search([], day)), url)
+        assert target.path == '/watenders/tender/display/tender-details.action'
+        key, = query['id']
+        portal.details.append(key)
+        ref = dict(_WA_NOTICES)[key]
+        return Response(f"""<table id="tbtitle"></table><table>
+            <tr><td>Number:</td><td>{ref}</td></tr>
+            <tr><td>Status:</td><td>Current</td></tr>
+            {portal.release_field}</table>
+            <span class="SMALL_GRAY">(Ver 1 - 12 Dec, 2026)</span>""".encode(), url)
+
+    monkeypatch.setattr(FeedClient, 'get', get)
+    return portal
+
+
+def test_wa_release_backfill_and_mobile_dates(db, policy, monkeypatch, wa_portal):
+    """An existing undated record must keep its ID and deadline after backfill."""
+    from app.services import paged_tender_queries
+
+    at = datetime(2026, 12, 20, 10)
+    monkeypatch.setattr(collector, 'now', lambda: at)
+    monkeypatch.setattr(paged_tender_queries, 'now', lambda: at)
+    cfg = replace(policy, retention_days=10)
+    client = create_app(cfg, db).test_client()
+    source = 'wa_tenders'
+
+    def run():
+        with db.transaction() as session:
+            state = session.get(SourceState, source)
+            state.next_fetch_at = at
+            state.last_attempt_at = at - timedelta(days=1)
+        job = collector.collect(db, cfg, source)
+        assert job['status'] == 'succeeded', job['error']
+        return job['result']
+
+    def page(**filters):
+        body = {'source_id': source, 'tab': 'opening', **filters}
+        response = client.post(ROUTE, headers=headers(cfg.read_key), json=body)
+        assert response.status_code == 200, response.json
+        return response.json
+
+    dates = dict(published_from='2026-12-10', published_to='2026-12-20')
+    weekly = wa_portal.weekly
+    wa_portal.weekly = _wa_search(_WA_NOTICES)
+    assert run()['new'] == 2
+    original = page()['results']
+    assert len(original) == 2 and all(row['opening_at'] is None for row in original)
+    assert page(**dates)['total'] == 0
+    assert len(wa_portal.details) == 2
+
+    # Reuse the undated details already in the DB and obtain dates from the search.
+    wa_portal.weekly = weekly
+    result = run()
+    assert (result['new'], result['updated'], result['unchanged']) == (0, 2, 0)
+    assert len(wa_portal.details) == 2
+    assert set(wa_portal.searches) == {f'{day}/12/2026' for day in range(13, 21)}
+    assert len(wa_portal.searches) == 8
+    assert page()['total'] == 2
+    saved = page(**dates)
+    assert saved['total'] == saved['source_counts'][source] == 2
+    assert {(r['id'], r['reference_no'], r['closing_at']) for r in saved['results']} == {
+        (r['id'], r['reference_no'], r['closing_at']) for r in original}
+    summary = page(source_id='all', summary_only=True, **dates)
+    assert summary['tab_counts']['opening'] == summary['source_counts'][source] == 2
+    assert page(published_from='2026-12-14', published_to='2026-12-16')['total'] == 2
+
+    # Perth midnight falls on the previous UTC date.
+    for day, ref, stamp in [('14', 'EMHS202616173', '2026-12-13T16:00:00Z'),
+                            ('16', 'SMT2026276', '2026-12-15T16:00:00Z')]:
+        row, = page(published_date=f'2026-12-{day}')['results']
+        assert row['reference_no'] == ref
+        assert row['opening_at'] == row['published_at'] == stamp
+    assert page(published_date='2026-12-15')['total'] == 0
+
+    # Even a fresh detail response without release fields must preserve verified dates.
+    with db.transaction() as session:
+        for row in session.scalars(select(Tender).where(Tender.source_id == source)):
+            fields = {**row.raw_payload['fields'], 'detail_checked_at': '2000-01-01T00:00:00'}
+            row.raw_payload = {**row.raw_payload, 'fields': fields}
+    wa_portal.searches.clear()
+    wa_portal.details.clear()
+    assert run()['unchanged'] == 2
+    assert not wa_portal.searches and len(wa_portal.details) == 2
+    assert page(**dates)['total'] == 2
+    preview = lifecycle.clean(db, cfg, at=datetime(2026, 12, 25, 8), apply=False)
+    assert preview['by_source'][source] == 1
+
+
+@pytest.mark.parametrize('case', ['wrong_day', 'wrong_id', 'wrong_ref', 'conflict', 'refusal'])
+def test_wa_rejects_unverified_release_dates(policy, wa_portal, case):
+    day = '14/12/2026'
+    if case == 'wrong_day':
+        wa_portal.days[day] = _wa_search(_WA_NOTICES[:1], '15/12/2026')
+    elif case == 'wrong_id':
+        wa_portal.days[day] = _wa_search([('99999', 'EMHS202616173')], day)
+    elif case == 'wrong_ref':
+        wa_portal.days[day] = _wa_search([('71760', 'OTHER')], day)
+    elif case == 'conflict':
+        wa_portal.days['15/12/2026'] = _wa_search(_WA_NOTICES[:1], '15/12/2026')
+    else:
+        wa_portal.refused = True
+    feed = adapter_for(policy.sources['wa_tenders']).collect(policy)
+    assert len(feed.records) == 2 and feed.warnings
+    assert wa_portal.searches
+    assert next(r for r in feed.records if r['external_id'] == '71760').get('published_at') is None
+    if case == 'refusal':
+        assert len(wa_portal.searches) == 1 and not wa_portal.details
+    if case in ('wrong_id', 'wrong_ref', 'conflict'):
+        assert next(r for r in feed.records if r['external_id'] == '71801')['published_at'] == '2026-12-16'
+
+
+def test_wa_explicit_detail_release_takes_priority(policy, wa_portal):
+    wa_portal.release_field = '<tr><th>Release Date:</th><td>14 Dec, 2026 9:30 AM</td></tr>'
+    wa_portal.weekly = _wa_search(_WA_NOTICES[:1], '13/12/2026', '20/12/2026')
+    feed = adapter_for(policy.sources['wa_tenders']).collect(policy)
+    row, = feed.records
+    assert row['published_at'] == '14 Dec, 2026 9:30 AM'
+    assert row['raw_payload']['published_origin'] == 'WA detail'

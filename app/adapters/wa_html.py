@@ -1,7 +1,11 @@
-"""Public Tenders WA New This Week listing and optional public notice details."""
+"""Tenders WA weekly notices with Perth release dates and optional public details.
+
+Use the public Release Date search one calendar day at a time. A weekly
+window, a document version and a first-seen timestamp cannot date a notice.
+"""
 from datetime import datetime, timedelta, timezone
 import re
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
@@ -16,6 +20,8 @@ DETAIL_PATH = '/watenders/tender/display/tender-details.action'
 DETAIL_BASE = 'https://' + WA_HOST + DETAIL_PATH
 DETAIL_REFRESH = timedelta(hours=24)
 MAX_DETAIL_REQUESTS = 50
+MAX_RELEASE_DAYS = 8  # "New This Week" includes both ends of the seven-day span.
+SEARCH_BASE = WA_URL.split('?', 1)[0]
 
 
 def clean(element):
@@ -37,7 +43,10 @@ def detail_id(href):
 
 
 def parse_listing(body):
-    soup = BeautifulSoup(body, 'html.parser')
+    return _listing_rows(BeautifulSoup(body, 'html.parser'))
+
+
+def _listing_rows(soup):
     table = soup.select_one('#tenderSearchResultsTable')
     message = clean(soup.select_one('.searchResultsMessage'))
     if re.search(r'truncat|too many|limit exceeded', message, re.I):
@@ -94,6 +103,89 @@ def parse_listing(body):
     return records
 
 
+def _release_window(soup):
+    """Read back the portal's actual Release Date criteria in Perth calendar days."""
+    form = soup.select_one('form#searchCriteriaForm')
+    if form is None:
+        return None
+    days = []
+    for name in ('openingDateFromString', 'openingDateToString'):
+        fields = form.select(f'input[name="{name}"]')
+        if len(fields) != 1:
+            return None
+        try:
+            days.append(datetime.strptime(fields[0].get('value', '').strip(), '%d/%m/%Y').date())
+        except ValueError:
+            return None
+    if not 0 <= (days[1] - days[0]).days < MAX_RELEASE_DAYS:
+        return None
+    return tuple(days)
+
+
+def _day_url(day):
+    value = day.strftime('%d/%m/%Y')
+    query = urlencode(dict(action='do-advanced-tender-search', state='Open',
+                           openingDateFromString=value, openingDateToString=value,
+                           viaSearchButton='true'))
+    return f'{SEARCH_BASE}?{query}'
+
+
+def _key(row):
+    return row['external_id'], row['reference_no']
+
+
+def _release_dates(client, cfg, accept, result, window):
+    """Return False on network refusal so optional detail requests stop as well."""
+    if not window:
+        return True
+    first, last = window
+    wanted = {_key(row): row for row in result.records if not row.get('published_at')}
+    if not wanted:
+        return True
+    matches = {}
+    can_continue = True
+    for index in range((last - first).days + 1):
+        # Older releases leave the rolling listing first.
+        day = first + timedelta(days=index)
+        if result.pages >= cfg.max_pages:
+            result.warnings.append('WA release search reached the configured page limit.')
+            break
+        try:
+            if client.remaining() <= cfg.http_timeout + cfg.delay_ms / 1000 + 1:
+                result.warnings.append('WA release search stopped at the fetch time budget.')
+                can_continue = False
+                break
+            response = client.get(_day_url(day), accept)
+        except FetchError as exc:
+            result.warnings.append(f'WA release search stopped on {day}: {exc}')
+            can_continue = False
+            break
+        result.pages += 1
+        page = BeautifulSoup(response.body, 'html.parser')
+        if (response.url.split('?', 1)[0] != SEARCH_BASE or _release_window(page) != (day, day)):
+            result.warnings.append(f'WA did not confirm the requested release date {day}.')
+            break
+        try:
+            daily = _listing_rows(page)
+        except FetchError as exc:
+            result.warnings.append(f'WA release results for {day} unavailable: {exc}')
+            continue
+        for item in daily:
+            key = _key(item)
+            if key in wanted:
+                matches.setdefault(key, set()).add(day)
+
+    for key, days in matches.items():
+        row = wanted[key]
+        closing_day = date_parts(row['closing_at'], ZONE)[1]
+        if len(days) != 1 or next(iter(days)) > closing_day:
+            result.warnings.append(f'WA conflicting release dates for notice {key[0]}.')
+            continue
+        row['published_at'] = next(iter(days)).isoformat()
+        row['raw_payload']['published_origin'] = 'WA single-day release search'
+    return can_continue
+
+
 def parse_detail(body, reference):
     doc = BeautifulSoup(body, 'html.parser')
     title = doc.select_one('#tbtitle')
@@ -102,7 +194,7 @@ def parse_detail(body, reference):
         raise FetchError('WA public tender details unavailable')
     fields = {}
     for tr in table.select('tr'):
-        cells = tr.find_all('td', recursive=False)
+        cells = tr.find_all(['th', 'td'], recursive=False)
         if len(cells) == 2:
             fields[clean(cells[0]).rstrip(':').casefold()] = cells[1]
     if clean(fields.get('number')) != reference or clean(fields.get('status')) != 'Current':
@@ -117,7 +209,8 @@ def parse_detail(body, reference):
 
     # Search-window boundaries and specification version dates are NOT release dates.
     published = None
-    for label in ('release date', 'opening date', 'published date', 'date published'):
+    for label in ('release date', 'opening date', 'published date', 'date published',
+                  'date released', 'advertised date', 'date advertised'):
         value = clean(fields.get(label))
         if value and date_parts(value, ZONE)[1] is not None:
             published = value
@@ -153,15 +246,14 @@ class WAHTMLAdapter(Adapter):
             response = client.get(WA_URL, self.accept)
             if urlsplit(response.url).path != urlsplit(WA_URL).path:
                 raise FetchError('WA redirected away from the tender search')
-            result.records = parse_listing(response.body)
+            listing = BeautifulSoup(response.body, 'html.parser')
+            result.records = _listing_rows(listing)
             result.pages = 1
             if len(result.records) > cfg.max_records:
                 raise FetchError('WA record limit exceeded')
-            if capture:
-                # Public HTML contains transient session data. Save sanitized data only.
-                import json
-                capture(1, json.dumps(result.records, ensure_ascii=False).encode())
             if not result.records:
+                if capture:
+                    capture(1, b'[]')
                 result.warnings.append('Empty WA search. Previous records retained.')
                 return result
 
@@ -170,12 +262,19 @@ class WAHTMLAdapter(Adapter):
             pending = []
             for row in result.records:
                 checked, detail = cache.get(row['external_id'], (None, None))
-                if detail:
+                if detail and detail.get('published_at'):
+                    value = detail['published_at']
+                    if date_parts(value, ZONE)[1] is not None:
+                        row['published_at'] = value
+                        row['raw_payload']['published_origin'] = detail.get('published_origin', 'WA detail')
+                if detail and 'unspsc' in detail:
                     row['raw_payload']['detail'] = detail
                     if checked:
                         row['raw_payload']['detail_checked_at'] = checked.isoformat()
                 if not checked or checked <= cutoff:
                     pending.append((checked or datetime.min, row))
+            if not _release_dates(client, cfg, self.accept, result, _release_window(listing)):
+                pending.clear()
             pending.sort(key=lambda pair: pair[0])
             # Keep a valid listing usable even if an optional detail page is unavailable.
             for _, row in pending[:MAX_DETAIL_REQUESTS]:
@@ -207,12 +306,24 @@ class WAHTMLAdapter(Adapter):
                 u['description'] for u in detail['unspsc'] if u.get('description')]))
             row['location'] = ', '.join(detail['regions']) or None
             row['description'] = detail['description'] or row['description']
-            row['published_at'] = detail['published_at']
+            if detail.get('published_at') and detail.get('published_origin', 'WA detail') == 'WA detail':
+                row['published_at'] = detail['published_at']
+                row['raw_payload']['published_origin'] = 'WA detail'
             row['specification_document_count'] = detail['specification_document_count']
         if incomplete:
             result.warnings.append(f'{incomplete} WA notices have listing data only. Details pending.')
-        if any(not r.get('published_at') for r in result.records):
-            result.warnings.append('WA release dates missing where the public notice has no explicit release field.')
+        missing = 0
+        for row in result.records:
+            if row.get('published_at'):
+                row['raw_payload']['published_at'] = row['published_at']
+            else:
+                missing += 1
+        if missing:
+            result.warnings.append(f'{missing} WA notices have no verified release date.')
+        if capture:
+            # Never save HTML, session URLs or cookies in probe output.
+            import json
+            capture(1, json.dumps(result.records, ensure_ascii=False).encode())
         return result
 
 
@@ -223,12 +334,19 @@ def saved_details(db, ids):
     found = {}
     with db.transaction() as session:
         for offset in range(0, len(ids), 250):
-            rows = session.execute(select(Tender.external_id, Tender.raw_payload).where(
+            rows = session.execute(select(Tender.external_id, Tender.raw_payload, Tender.published_at).where(
                 Tender.source_id == 'wa_tenders',
                 Tender.external_id.in_(ids[offset:offset+250])))
-            for external, payload in rows:
+            for external, payload, published in rows:
                 fields = (payload or {}).get('fields', {})
-                if not isinstance(fields, dict) or not isinstance(fields.get('detail'), dict):
+                if not isinstance(fields, dict):
+                    continue
+                detail = dict(fields['detail']) if isinstance(fields.get('detail'), dict) else {}
+                value = fields.get('published_at') or detail.get('published_at') or iso(published)
+                if value:
+                    detail['published_at'] = value
+                    detail['published_origin'] = fields.get('published_origin', 'WA detail')
+                if not detail:
                     continue
                 try:
                     checked = datetime.fromisoformat(fields.get('detail_checked_at', ''))
@@ -236,5 +354,5 @@ def saved_details(db, ids):
                         checked = checked.astimezone(timezone.utc).replace(tzinfo=None)
                 except (ValueError, TypeError):
                     checked = None
-                found[external] = checked, fields['detail']
+                found[external] = checked if 'unspsc' in detail else None, detail
     return found
