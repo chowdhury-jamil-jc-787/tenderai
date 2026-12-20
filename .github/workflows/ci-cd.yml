@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       check_only:
-        description: 'Check live AusTender, Victoria and supplier alerts on the VPS without deploying'
+        description: 'Check direct AusTender and Victoria access on the current VPS without deploying'
         type: boolean
         required: false
         default: false
@@ -49,7 +49,7 @@ jobs:
     steps:
 
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -70,7 +70,7 @@ jobs:
           fi
 
       - name: Setup Python 3.11
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.11'
           cache: pip
@@ -87,103 +87,88 @@ jobs:
         run: |
           python -m compileall -q app tests run.py wsgi.py setup_env.py live_tenders.py local_tenders.py
 
-      - name: Validate browser worker without contacting the portals
-        shell: bash
-        run: |
-          set -euo pipefail
-          git ls-files --error-unmatch -- app/cli.py app/adapters/local_brave.py live_tenders.py local_tenders.py
-          python -m playwright install chromium --no-shell --no-remove --dry-run
-          python - <<'PY'
-          from app import cli
-          import live_tenders
-
-          adapter = cli.browser_adapter()
-          if set(adapter.SOURCES) != {'austender', 'vic_tenders'} or cli.BROWSER_SOURCES != set(adapter.SOURCES):
-              raise SystemExit('Unexpected browser source configuration')
-          if not cli.parser().parse_args(['worker', '--check']).check:
-              raise SystemExit('Missing worker schedule check')
-          options = live_tenders.browser_options()
-          if not (options['headless'] and options['chromium_sandbox']):
-              raise SystemExit('Expected sandboxed headless Chromium on Linux')
-          print('PASS: browser worker imports and Linux configuration')
-          PY
-
-      - name: Test both supplier alerts and scheduler in isolation
+      - name: Validate direct HTTPS reader and scheduler offline
         shell: bash
         env:
           DATABASE_URL: 'sqlite://'
           ENV_FILE: .env.example
         run: |
           set -euo pipefail
-          python live_tenders.py --check-alerts
+          git ls-files --error-unmatch -- app/cli.py app/http.py app/adapters/local_brave.py app/adapters/vic_html.py live_tenders.py local_tenders.py
+          python live_tenders.py --check-direct
           python - <<'PY'
           import os
           import secrets
           from dataclasses import replace
           from datetime import datetime, timedelta
-          from email.message import EmailMessage
-          from pathlib import Path
-          from tempfile import TemporaryDirectory
           from unittest.mock import patch
           from sqlalchemy import select
           from app import cli
           from app.config import Settings
           from app.db import Database
+          from app.errors import FetchError
           from app.models import SourceState, Tender
           from app.services import collector
-          import live_tenders as live
 
-          os.environ.update(API_ADMIN_KEY=secrets.token_urlsafe(40), API_READ_KEY=secrets.token_urlsafe(40))
+          live = cli.direct_reader()
+          aus, vic = 'austender', 'vic_tenders'
+          assert cli.DIRECT_SOURCES == {aus, vic}
+          assert cli.parser().parse_args(['probe', vic, '--direct']).direct
+          assert cli.parser().parse_args(['worker', '--check']).check
+          assert cli.parser().parse_args(['direct-status']).command == 'direct-status'
+          os.environ.update(API_ADMIN_KEY=secrets.token_hex(32), API_READ_KEY=secrets.token_hex(32))
           cfg = Settings.load()
           if str(cfg.database_url) != 'sqlite://':
-              raise SystemExit('Alert tests require in-memory SQLite')
-          cfg = replace(cfg, retention_days=10, geo_checks_per_run=0, sources={
-              sid: replace(src, enabled=sid in cli.BROWSER_SOURCES) for sid, src in cfg.sources.items()
-          })
+              raise SystemExit('Direct tests require in-memory SQLite')
+          cfg = replace(cfg, daily_collection=True, retention_days=10, geo_checks_per_run=0,
+                        delay_ms=0, sources={sid: replace(cfg.sources[sid], enabled=True,
+                        options={'fetch_details': False}) for sid in (aus, vic)})
           db = Database(cfg)
           db.initialize()
           collector.sync_sources(db, cfg)
-          start = datetime(2026, 1, 5, 8)  # 14:00 in Dhaka, stored as UTC.
-          links = {
-              'austender': 'https://www.tenders.gov.au/Atm/Show/00000000-0000-0000-0000-000000000001',
-              'vic_tenders': 'https://www.tenders.vic.gov.au/tender/view?id=1',
-          }
-          with TemporaryDirectory() as tmp, patch.object(cli, 'now') as clock, patch.object(live, 'now', return_value=start), patch.object(live.local, 'now', return_value=start):
-              for sid, link in links.items():
-                  folder = Path(tmp) / sid
-                  folder.mkdir(mode=0o700)
-                  prefix = cli.ALERT_PREFIX[sid]
-                  os.environ[prefix + '_DIR'] = str(folder)
-                  os.environ[prefix + '_FROM'] = 'fixture@example.invalid'
-                  msg = EmailMessage()
-                  msg['From'] = os.environ[prefix + '_FROM']
-                  msg['Subject'] = 'New tender'
-                  reference = 'ATM ID: CI01' if sid == 'austender' else 'RFx Number: CI02'
-                  msg.set_content(f'{reference}\nTitle: Electrical lighting\nOpened: 02/01/2026\n'
-                                  f'Closing: 25/01/2026\nUNSPSC: 39000000 Electrical\n{link}')
-                  (folder / 'notice.eml').write_bytes(msg.as_bytes())
-                  with db.transaction() as session:
-                      state = session.get(SourceState, sid)
-                      state.last_error = 'HTTP 403'
-                      state.next_fetch_at = start + timedelta(days=2)
+          start = datetime(2026, 1, 5, 8)  # 14:00 Asia/Dhaka, in UTC
+          with db.transaction() as session:
+              for sid in (aus, vic):
+                  session.get(SourceState, sid).next_fetch_at = start
+
+          # Reproduce a refused AusTender feed and a usable Victoria listing.
+          # No requests leave this process. Do not use the production database.
+          def document(url, **kwargs):
+              if url == live.URLS[aus]:
+                  raise FetchError('HTTP 403 (simulated)', retry_after=7200)
+              assert url == live.URLS[vic]
+              return b"""<main id="content"><h2>Search Results</h2><table>
+              <tr id="tenderRow1" data-tender-code="CI01"><td>
+              <a class="tenderRowTitle" href="/tender/view?id=1">Electrical lighting</a>
+              <span class="tender-row-state">Open</span><span class="opening_date">02/01/2026</span>
+              <span class="closing_date">25/01/2026</span>
+              <div class="line-item-detail">Issued by: Test agency</div>
+              <div class="line-item-detail">UNSPSC 1: 39000000 - Electrical Systems - 100%</div>
+              </td></tr></table><div class="paging">Records: 1</div></main>"""
+
+          with (patch.object(live._DocumentClient, 'document', side_effect=document) as requests,
+                patch.object(live, 'now', return_value=start),
+                patch.object(cli, 'now', return_value=start),
+                patch.object(collector, 'now', return_value=start) as clock,
+                patch('socket.getaddrinfo', side_effect=AssertionError('Unexpected network access'))):
               clock.return_value = start - timedelta(seconds=1)
-              cli.run_due_alerts(db, cfg)
-              assert all(row['last_scan'] is None for row in cli.alert_status(db, cfg)['sources'].values())
+              assert not collector.due_sources(db, cfg)
               clock.return_value = start
-              cli.run_due_alerts(db, cfg)
-              cli.run_due_alerts(db, cfg)
-              status = cli.alert_status(db, cfg)
-              assert status['owner'] == 'main'
+              assert set(collector.due_sources(db, cfg)) == {aus, vic}
+              assert cli.collect_due_source(db, cfg, aus)['status'] == 'failed'
+              assert cli.collect_due_source(db, cfg, vic)['status'] == 'succeeded'
+              for sid in (aus, vic):
+                  assert cli.collect_due_source(db, cfg, sid) is None
+              assert requests.call_count == 2
+              status = cli.direct_status(db, cfg)
+              assert status['owner'] == 'main' and status['transport'] == 'direct HTTPS'
+              assert status['sources'][aus]['last_error'] == 'HTTP 403'
+              assert status['sources'][vic]['last_success'] is not None
               with db.transaction() as session:
-                  assert sorted(session.scalars(select(Tender.source_id))) == sorted(links)
-                  for sid in links:
-                      scan = status['sources'][sid]['last_scan']
-                      assert scan['status'] == 'completed' and scan['inserted'] == 1
-                      state = session.get(SourceState, sid)
-                      assert state.last_error == 'HTTP 403' and state.last_success_at is None
-                      assert state.next_fetch_at == start + timedelta(days=2)
+                  assert list(session.scalars(select(Tender.source_id))) == [vic]
+                  assert session.get(SourceState, aus).next_fetch_at >= start + timedelta(hours=2)
           db.engine.dispose()
-          print('PASS: both alert imports, daily scheduling, duplicate prevention and portal backoff')
+          print('PASS: direct collection, separate results, 14:00 schedule and retry delays')
           PY
 
       - name: Run automated tests
@@ -236,7 +221,7 @@ jobs:
     steps:
 
       - name: Checkout tested repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -271,9 +256,9 @@ jobs:
             ':(exclude)*.zip'
 
           tar -tzf "$RUNNER_TEMP/tender.tar.gz" > "$RUNNER_TEMP/tender-files.txt"
-          for file in app/cli.py app/adapters/local_brave.py live_tenders.py local_tenders.py; do
+          for file in app/cli.py app/http.py app/adapters/local_brave.py app/adapters/vic_html.py live_tenders.py local_tenders.py; do
             grep -Fx -- "$file" "$RUNNER_TEMP/tender-files.txt" || {
-              echo "Required browser file missing from deployment: $file"
+              echo "Required direct reader file missing from deployment: $file"
               exit 1
             }
           done
@@ -333,7 +318,7 @@ jobs:
           remote="$VPS_USERNAME@$VPS_HOST"
 
           # Diagnostics are separate from installation and rollback. Only fixed labels,
-          # times and counts are allowed into the Actions report. Never forward mailbox,
+          # times and counts are allowed into the Actions report. Never forward raw
           # journal, portal or database error text to the runner.
           verify_vps() {
             local rc=0 report
@@ -353,20 +338,17 @@ jobs:
           /usr/bin/systemctl is-active --quiet tender-api.service
           /usr/bin/systemctl is-active --quiet tender-worker.service
           .venv/bin/python -u - <<'PY'
-          import contextlib
-          import io
           import json
           import logging
           import re
           import subprocess
           import sys
-          from datetime import date, timedelta, timezone
+          from datetime import timezone
           from app import cli
           from app.config import settings
           from app.db import Database
           from app.models import SourceState, now
           from app.services import lifecycle, settings_service
-          import live_tenders as live
 
           logging.disable(logging.CRITICAL)
           issues = False
@@ -392,65 +374,46 @@ jobs:
               if not source or not source.enabled or owner != 'main':
                   line('SKIP', name, 'VPS collection is disabled or assigned elsewhere.')
                   return False
-              at = now()
               if state is None:
                   line('FAIL', name, 'Missing source registration.')
                   return False
-              history = f'Last successful scheduled or manual feed fetch {stamp(state.last_success_at)}.'
+              at = now()
+              history = f'Last saved feed success {stamp(state.last_success_at)}.'
               if state.active_run_id is not None:
                   active = state.lease_until and state.lease_until > at
                   line('WAIT', name, ('Worker is collecting. ' if active else 'Pending worker lease recovery. ') + history)
                   return False
-              if state.last_error and state.next_fetch_at and state.next_fetch_at > at:
-                  error = 'HTTP 403' if '403' in state.last_error else 'previous fetch failed'
-                  line('WAIT', name, f'{error}, retry no earlier than {stamp(state.next_fetch_at)}. {history}')
+              if state.last_attempt_at and state.next_fetch_at and state.next_fetch_at > at:
+                  code = re.search(r'\bHTTP ([0-9]{3})\b', state.last_error or '')
+                  reason = 'Last attempt HTTP ' + code[1] if code else (
+                      'Previous fetch failed' if state.last_error else 'Collection interval active')
+                  line('WAIT', name, f'{reason}. No probe before {stamp(state.next_fetch_at)}. {history}')
                   return False
-              probe = run_cli('probe', sid, timeout=240)
-              # The CLI writes progress followed by a single JSON result.
-              status = re.search(r'^(?:AusTender|Victoria) \| HTTP ([0-9]{3})$', probe.stdout, re.M)
-              http = 'HTTP ' + status[1] if status else 'no HTTP status'
-              if probe.returncode:
-                  line('FAIL', name, f'Live probe failed ({http}). {history}')
-                  return False
-              pos = probe.stdout.rfind('\n{')
-              data = json.loads(probe.stdout[pos+1:])
-              if (data.get('source_id') != sid or data.get('database_changes') is not False
-                      or http != 'HTTP 200' or type(data.get('received')) is not int
-                      or type(data.get('eligible')) is not int):
-                  line('FAIL', name, 'Unexpected probe result.')
-                  return False
-              warnings = len(data.get('warnings') or [])
-              line('WARN' if warnings else 'PASS', name,
-                   f"Live {http}, received {data['received']}, eligible {data['eligible']}, warnings {warnings}. {history}")
-              return True
 
-          def check_mail(sid, name, info, cfg):
-              mode = info['mode']
-              if mode != 'scheduled':
-                  reason = mode if mode in ('not configured', 'incomplete', 'source disabled') else 'inactive on this VPS'
-                  line('WARN', name, 'Email ' + reason + '. No folder preview.')
-                  return
-              scan = info['last_scan']
-              previous = 'No scheduled scan recorded.'
-              if scan:
-                  status = scan.get('status')
-                  if status not in ('completed', 'empty', 'failed', 'running', 'review'):
-                      status = 'unknown'
-                  day = date.fromisoformat(scan['day'])
-                  previous = f"Last scan {day} {status}, inserted {int(scan.get('inserted', 0))}."
-              # db=None selects preview mode. Email imports belong exclusively to the worker.
-              with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                  counts = live.run_alert_import(cfg, sid, db=None)
-              msg, bad, conflicts, eligible = (int(counts[key]) for key in
-                  ('messages', 'rejected_messages', 'conflicting_notices', 'eligible'))
-              at = now()
-              window = lifecycle.daily_start(at)
-              if at < window:
-                  window -= timedelta(days=1)
-              clean = (msg and not bad and not conflicts and scan and scan.get('status') == 'completed'
-                       and day == window.date())
-              line('PASS' if clean else 'WARN', name,
-                   f'Folder preview {msg} messages, {eligible} eligible, {bad} rejected, {conflicts} conflicts. {previous}')
+              probe = run_cli('probe', sid, '--direct', timeout=240)
+              label = re.escape(name)
+              statuses = re.findall(rf'^{label} \| HTTP ([0-9]{{3}})$', probe.stdout, re.M)
+              http = 'HTTP ' + statuses[-1] if statuses else 'no HTTP status'
+              if probe.returncode:
+                  line('FAIL', name, f'Direct probe failed ({http}). {history}')
+                  return False
+              # Parse only the final count report. Do not expose arbitrary source output.
+              data = json.loads(probe.stdout[probe.stdout.rfind('\n{')+1:])
+              if (data.get('source_id') != sid or data.get('database_changes') is not False
+                      or not statuses or any(code != '200' for code in statuses)
+                      or type(data.get('received')) is not int or type(data.get('eligible')) is not int
+                      or not 0 <= data['eligible'] <= data['received']
+                      or not isinstance(data.get('warnings'), list)):
+                  line('FAIL', name, 'Unexpected direct probe result.')
+                  return False
+              warnings = len(data['warnings'])
+              details = re.findall(rf'^{label} detail \| HTTP ([0-9]{{3}})$', probe.stdout, re.M)
+              summary = f"Live {http}, received {data['received']}, eligible {data['eligible']}, warnings {warnings}."
+              if details:
+                  summary += f" Detail requests returning 200: {details.count('200')}/{len(details)}."
+              partial = warnings or any(code != '200' for code in details)
+              line('WARN' if partial else 'PASS', name, f'{summary} {history}')
+              return True
 
           def verify():
               global portal_failure, critical
@@ -459,7 +422,7 @@ jobs:
               try:
                   cfg = settings_service.effective_config(db, cfg)
                   if run_cli('worker', '--check').returncode:
-                      line('FAIL', 'Worker', 'Browser schedule check failed.')
+                      line('FAIL', 'Worker', 'Direct reader or schedule check failed.')
                       critical = True
                   health = settings_service.worker_status(db, cfg)
                   if not health.get('healthy'):
@@ -467,15 +430,21 @@ jobs:
                       critical = True
                   else:
                       line('PASS', 'Services', 'API and worker active, database reachable, heartbeat healthy.')
-                  report = cli.alert_status(db, cfg)
+                  report = cli.direct_status(db, cfg)
                   owner = report['owner']
-                  if owner != 'main':
-                      line('FAIL', 'Scheduler', 'Owner is not main. VPS collection is inactive.')
+                  if owner != 'main' or report['transport'] != 'direct HTTPS':
+                      line('FAIL', 'Scheduler', 'Direct collection is inactive on the main VPS worker.')
                       critical = True
+                  elif cfg.daily_collection:
+                      line('PASS', 'Scheduler', 'Direct HTTPS on the VPS from 14:00 Asia/Dhaka.')
                   else:
-                      line('PASS', 'Scheduler', 'Main VPS worker. Configured email scans start at 14:00 Asia/Dhaka.')
+                      line('WARN', 'Scheduler', 'Direct HTTPS uses source intervals. Daily scheduling is disabled.')
+                  policy = f'Retention {cfg.retention_days} days' if cfg.retention_days else 'Retention disabled'
+                  policy += f', configured electrical-only ingestion {cfg.electrical_ingest}.'
+                  line('PASS' if cfg.retention_days == 10 and cfg.electrical_ingest else 'WARN', 'Settings', policy)
                   for sid, name in (('austender', 'AusTender'), ('vic_tenders', 'Victoria')):
                       try:
+                          # Read again immediately before each probe. A worker may have just started.
                           with db.transaction() as session:
                               state = session.get(SourceState, sid)
                               if state:
@@ -485,10 +454,6 @@ jobs:
                       except Exception:
                           line('FAIL', name, 'Portal check timed out or returned an invalid result.')
                           portal_failure = True
-                      try:
-                          check_mail(sid, name + ' alerts', report['sources'][sid], cfg)
-                      except Exception:
-                          line('WARN', name + ' alerts', 'Preview unavailable. Check private folder access and sender settings.')
               finally:
                   db.engine.dispose()
 
@@ -497,7 +462,6 @@ jobs:
           except Exception:
               line('FAIL', 'VPS', 'Unable to verify the installed worker, configuration or database.')
               critical = True
-          # Distinguish runtime failure, incomplete portal access and optional alert warnings.
           sys.exit(1 if critical else 20 if portal_failure else 21 if issues else 0)
           PY
           REMOTE_CHECK
@@ -513,7 +477,9 @@ jobs:
                 echo '**Live access remains unverified for at least one source.**' >> "$GITHUB_STEP_SUMMARY"
                 if [[ "$CHECK_ONLY" == true ]]; then return 1; fi
                 ;;
-              21) echo '::warning::Live listings passed with warnings. Review the alert and listing results.' ;;
+              21) echo '::warning::Direct listings passed. Review settings or detail warnings in the summary.'
+                echo 'Both listings passed with warnings. Probes did not save notices.' >> "$GITHUB_STEP_SUMMARY"
+                ;;
               *)
                 echo '::error::VPS verification could not complete. Check the services and production configuration.'
                 echo '**VPS verification failed.**' >> "$GITHUB_STEP_SUMMARY"
@@ -708,7 +674,7 @@ jobs:
           done
 
           [[ $("$SYSTEMCTL" show "$WORKER" -p User --value) == "$(id -un)" ]] || {
-            echo 'The deployment and worker accounts must match for the private Chromium cache.'
+            echo 'The deployment and worker accounts must match for the private configuration.'
             exit 1
           }
 
@@ -774,51 +740,10 @@ jobs:
             "$1" -m pip check
           }
 
-          # Use the worker account, its private cache and the same sandbox settings.
-          # Never source the production .env as shell code or give it to Chromium.
+          # Check dependencies and both parsers while the old release is still live.
           export HOME=/home/ampecportal
-          # Keep smoke tests from leaving bytecode beside the live reader files on rollback.
           export PYTHONDONTWRITEBYTECODE=1
-          unset XDG_CACHE_HOME PLAYWRIGHT_BROWSERS_PATH TENDER_CHROMIUM_EXECUTABLE
-          worker_prefix=()
-          if command -v setpriv >/dev/null; then
-            worker_prefix=(setpriv --no-new-privs)
-          fi
-
-          verify_browser() {
-            "${worker_prefix[@]}" "$1" - "$ENV_PATH" "$APP" "$2" <<'PY'
-          import os
-          from pathlib import Path
-          import subprocess
-          import sys
-          from dotenv import dotenv_values
-
-          env_file, public_dir, phase = sys.argv[1:]
-          config = dotenv_values(env_file)
-          for name in ('XDG_CACHE_HOME', 'PLAYWRIGHT_BROWSERS_PATH', 'TENDER_CHROMIUM_EXECUTABLE'):
-              if config.get(name):
-                  os.environ[name] = config[name]
-
-          executable = os.environ.get('TENDER_CHROMIUM_EXECUTABLE', '').strip()
-          cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
-          path = Path(executable or os.environ.get('PLAYWRIGHT_BROWSERS_PATH') or cache / 'ms-playwright')
-          if not path.is_absolute() or path.resolve().is_relative_to(Path(public_dir).resolve()):
-              raise SystemExit('Configure an absolute Chromium path outside the public application directory.')
-
-          def run(*args):
-              result = subprocess.run([sys.executable, *args], check=False)
-              if result.returncode:
-                  raise SystemExit('Chromium setup or offline browser check failed. See the preceding error.')
-
-          if phase == 'prepare' and not executable:
-              # Keep earlier browser revisions usable if the previous release needs to restart.
-              run('-m', 'playwright', 'install', 'chromium', '--no-shell', '--no-remove', '--no-progress')
-          run('live_tenders.py', '--check-browser')
-          PY
-          }
-
-          # Do all downloads and the first real browser launch while production is running.
-          echo "Checking staged Python environment and headless Chromium"
+          echo "Checking staged Python environment and direct reader"
           (
             cd "$stage/incoming"
             install_runtime "$stage/build-venv/bin/python"
@@ -831,6 +756,7 @@ jobs:
           from app.db import Database
           from app.models_v2 import AppSetting
           from app.services.settings_service import effective_config
+          from app import cli
           from live_tenders import AUS, VIC, URLS
 
           try:
@@ -847,6 +773,7 @@ jobs:
           except Exception as exc:
               raise SystemExit(f'Cannot read the VPS settings ({type(exc).__name__}). Check the private ENV_FILE and database access.') from None
 
+          cli.direct_reader()
           problems = []
           for sid, fmt in ((AUS, 'rss'), (VIC, 'vic_html')):
               source = cfg.sources.get(sid)
@@ -864,8 +791,7 @@ jobs:
               print('::warning::Check DAILY_COLLECTION, TENDER_RETENTION_DAYS and ELECTRICAL_INGEST_ONLY in the private VPS file.')
           print(f'VPS settings: daily={cfg.daily_collection}, retention_days={cfg.retention_days}, electrical_only={cfg.electrical_ingest}')
           PY
-            "$stage/build-venv/bin/python" live_tenders.py --check-alerts
-            verify_browser "$stage/build-venv/bin/python" prepare
+            "$stage/build-venv/bin/python" live_tenders.py --check-direct
           )
 
           # =============================================
@@ -915,7 +841,7 @@ jobs:
           "$PYTHON" -m venv .venv
 
           install_runtime .venv/bin/python
-          verify_browser .venv/bin/python installed
+          .venv/bin/python live_tenders.py --check-direct
 
           # =============================================
           # DATABASE MIGRATION
@@ -943,7 +869,7 @@ jobs:
           .venv/bin/python -m app.cli init
           .venv/bin/python -m app.cli schema-status
           .venv/bin/python -m app.cli worker --check
-          .venv/bin/python -m app.cli alert-status >/dev/null
+          .venv/bin/python -m app.cli direct-status >/dev/null
 
           # =============================================
           # START API AND WORKER
@@ -1140,8 +1066,8 @@ jobs:
           {
             echo "Deployed $GITHUB_SHA to https://tenderai.ampecportal.com"
             echo
-            echo "Chromium rendered the offline test page and the worker schedule check completed."
-            echo "The alert parsers passed synthetic checks. The VPS worker handles scheduled imports."
+            echo "Both offline parsers and the worker schedule check passed."
+            echo "The following live probes are read-only. The VPS worker saves scheduled collections."
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 

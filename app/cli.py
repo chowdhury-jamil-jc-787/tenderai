@@ -1,14 +1,14 @@
 """One command set for independent probes, MySQL initialization and scheduling."""
 import argparse
-from datetime import datetime, timedelta
+from dataclasses import replace
+from datetime import timedelta, timezone
 from importlib import import_module
 import json
 import logging
-import os
+import re
 from pathlib import Path
 import sys
 import time
-from uuid import uuid4
 
 from app.config import settings
 from app.db import Database
@@ -19,7 +19,9 @@ from app.services import collector,queries,accounts,settings_service,lifecycle
 log=logging.getLogger(__name__)
 
 # Keep unrelated sources usable even when a browser dependency is missing.
-BROWSER_SOURCES = frozenset(('austender', 'vic_tenders'))
+DIRECT_SOURCES = frozenset(('austender', 'vic_tenders'))
+# Keep the existing CLI and database assignment compatible with Windows installations.
+BROWSER_SOURCES = DIRECT_SOURCES
 OWNER_KEY = 'browser_collection_owner'
 OWNERS = ('main', 'windows', 'paused')
 
@@ -37,7 +39,7 @@ def browser_owner(db):
 
 
 def set_browser_owner(db, owner):
-    """Move only the two scheduled browser sources. Do not reset provider wait times."""
+    """Move only the two scheduled tender sources. Do not reset provider wait times."""
     from app.models import SourceState
     from app.models_v2 import AppSetting
     from sqlalchemy import select
@@ -49,14 +51,10 @@ def set_browser_owner(db, owner):
         row = session.get(AppSetting, OWNER_KEY)
         if row is not None and row.value == {'owner': owner}:
             return
-        for sid in ALERT_PREFIX:
-            scan = session.get(AppSetting, _alert_key(sid))
-            if scan and scan.value.get('status') == 'running' and _alert_waiting(scan.value, now()):
-                raise ValueError('A supplier alert scan is running. Let it finish before switching.')
         states = session.scalars(select(SourceState).where(
             SourceState.id.in_(BROWSER_SOURCES)).order_by(SourceState.id).with_for_update()).all()
         if any(s.active_run_id and s.lease_until and s.lease_until > now() for s in states):
-            raise ValueError('A browser collection is in progress. Let it finish before switching.')
+            raise ValueError('A collection is in progress. Let it finish before switching.')
         if row is None:
             row = AppSetting(key=OWNER_KEY)
             session.add(row)
@@ -98,180 +96,161 @@ def show_browser_schedule(db, cfg):
     browser_adapter().print_schedule(db, cfg)
 
 
-class ScheduledBrowser:
-    """Defer setup until the collector owns the source lease and can record failures."""
-    def __init__(self, db, source_id):
+def direct_reader():
+    """Keep dependency errors local to the source instead of stopping the worker."""
+    try:
+        module = import_module('live_tenders')
+        helpers = import_module('app.adapters.local_brave')
+    except (ImportError, SystemExit) as exc:
+        raise FetchError('Check live_tenders.py, local_tenders.py and the installed adapters.') from exc
+    if (not all(callable(getattr(module, name, None)) for name in
+                ('DirectSource', 'direct_preview', '_validate_source'))
+            or not all(callable(getattr(helpers, name, None)) for name in
+                       ('_detail', '_existing', '_fill_missing'))
+            or set(getattr(module, 'URLS', {})) != DIRECT_SOURCES):
+        raise FetchError('Install the direct HTTPS reader and matching public detail helpers.')
+    return module
+
+
+class PortalSource:
+    """Load the reader after claiming the source so failures appear in job history."""
+
+    def __init__(self, db, source_id, *, browser=False):
         self.db = db
         self.source_id = source_id
+        self.browser = browser
 
     def collect(self, cfg, capture=None):
         source = collector.source_for(cfg, self.source_id)
-        reader = browser_adapter().BrowserSource(source, self.db)
+        if self.browser:
+            reader = browser_adapter().BrowserSource(source, self.db)
+        else:
+            reader = direct_reader().DirectSource(source, self.db)
         return reader.collect(cfg, capture=capture)
 
 
-def collect_due_source(db, cfg, source_id):
-    if source_id in BROWSER_SOURCES:
-        return collector.collect(db, cfg, source_id, scheduled=True,
-                                 adapter=ScheduledBrowser(db, source_id))
-    return collector.collect(db, cfg, source_id, scheduled=True)
+def collect_due_source(db, cfg, source_id, *, browser=False):
+    if source_id not in DIRECT_SOURCES:
+        return collector.collect(db, cfg, source_id, scheduled=True)
+    return collector.collect(
+        db, replace(cfg, electrical_ingest=True), source_id, scheduled=True,
+        adapter=PortalSource(db, source_id, browser=browser),
+    )
 
 
-# Email is an optional, incremental source. Its daily marker and retry time
-# are independent of the public portal's success, lease and HTTP backoff.
-ALERT_PREFIX = {'austender': 'TENDER_AUS_ALERT', 'vic_tenders': 'TENDER_VIC_ALERT'}
-ALERT_COUNTS = ('messages', 'rejected_messages', 'conflicting_notices',
-                'unique_notices', 'eligible', 'inserted', 'existing_skipped')
-ALERT_RETRY = timedelta(minutes=15)
+def collect_manual(db, cfg, source_id):
+    if source_id not in DIRECT_SOURCES:
+        return collector.collect(db, cfg, source_id)
+    # With a custom adapter the collector checks the interval under its row
+    # lock only for scheduled=True. Disable just the daily gate for this call.
+    result = collect_due_source(db, replace(cfg, daily_collection=False), source_id)
+    if result is None:
+        raise BusyError('Source is waiting for its collection interval or retry delay.')
+    return result
 
 
-def _alert_config(sid):
-    prefix = ALERT_PREFIX[sid]
-    folder = os.getenv(prefix + '_DIR', '').strip()
-    sender = os.getenv(prefix + '_FROM', '').strip()
-    if not folder and not sender:
-        return 'not configured'
-    return 'settings present' if folder and sender else 'incomplete'
+def _stamp(at):
+    if at is None:
+        return None
+    return at.replace(tzinfo=timezone.utc).astimezone(lifecycle.DHAKA).isoformat(timespec='seconds')
 
 
-def _alert_key(sid):
-    return 'supplier_alert_' + sid
+def _next_due(cfg, source, state, at):
+    due = max(at, state.next_fetch_at)
+    if state.last_attempt_at:
+        due = max(due, state.last_attempt_at + timedelta(seconds=source.interval_seconds))
+    if state.active_run_id is not None and state.lease_until:
+        due = max(due, state.lease_until)
+    if cfg.daily_collection:
+        start = lifecycle.daily_start(at)
+        if state.last_success_at and state.last_success_at >= start:
+            start += timedelta(days=1)
+        due = max(due, start)
+        due = max(due, lifecycle.daily_start(due))
+    return due
 
 
-def _alert_waiting(value, at):
-    deadline = value.get('wait_until_utc')
-    return bool(deadline and datetime.fromisoformat(deadline) > at)
-
-
-def alert_status(db, cfg):
-    """Report configuration and last scan. Do not open mail, launch a browser or write."""
-    from app.models_v2 import AppSetting
+def direct_status(db, cfg):
+    """Return safe, read-only scheduling and history data. No portal requests."""
+    from app.models import SourceState
     owner = browser_owner(db)
-    report = {'owner': owner, 'schedule': '14:00 Asia/Dhaka', 'sources': {}}
+    at = now()
+    report = {
+        'owner': owner, 'timezone': 'Asia/Dhaka',
+        'schedule': '14:00' if cfg.daily_collection else 'source intervals',
+        'transport': {'main': 'direct HTTPS', 'windows': 'Windows browser', 'paused': 'paused'}[owner],
+        'retention_days': cfg.retention_days, 'sources': {},
+    }
     with db.transaction() as session:
-        for sid in ALERT_PREFIX:
-            source = cfg.sources.get(sid)
-            row = session.get(AppSetting, _alert_key(sid))
-            config = _alert_config(sid)
-            if not source or not source.enabled:
-                mode = 'source disabled'
-            elif owner != 'main':
-                mode = 'owner is ' + owner
-            elif not sys.platform.startswith('linux'):
-                mode = 'Linux main worker only'
-            elif config != 'settings present':
-                mode = config
+        for sid in sorted(DIRECT_SOURCES):
+            src = cfg.sources.get(sid)
+            state = session.get(SourceState, sid)
+            enabled = bool(src and src.enabled)
+            entry = dict(enabled=enabled, registered=state is not None, eligible_from=None)
+            report['sources'][sid] = entry
+            if state is not None:
+                error = state.last_error or ''
+                code = re.search(r'\bHTTP (\d{3})\b', error)
+                entry.update(
+                    last_attempt=_stamp(state.last_attempt_at),
+                    last_success=_stamp(state.last_success_at),
+                    last_error=('HTTP ' + code[1] if code else 'collection failed' if error else None),
+                    active_run_id=state.active_run_id,
+                    lease_until=_stamp(state.lease_until),
+                )
+            if not enabled:
+                entry['state'] = 'disabled'
+            elif state is None:
+                entry['state'] = 'missing registration'
+            elif owner == 'paused':
+                entry['state'] = 'paused'
             else:
-                mode = 'scheduled'
-            last = dict(row.value) if row else {}
-            last.pop('claim', None)
-            report['sources'][sid] = dict(configuration=config, mode=mode, last_scan=last or None)
+                due = _next_due(cfg, src, state, at)
+                entry['eligible_from'] = _stamp(due)
+                if state.active_run_id is not None:
+                    active = state.lease_until and state.lease_until > at
+                    entry['state'] = 'collecting' if active else 'expired lease'
+                else:
+                    entry['state'] = 'due' if due <= at else 'waiting'
     return report
 
 
-def _claim_alert(db, cfg, sid):
-    """Serialize only the scheduler decision. Never hold a lock while reading mail."""
-    from app.models import SourceState
-    from app.models_v2 import AppSetting
-    with db.transaction() as session:
-        # set_browser_owner and set_source acquire the same lock first.
-        collection = settings_service.setting_row(session, 'collection')
-        source = cfg.sources.get(sid)
-        if (not source or not source.enabled
-                or not collection.value.get(sid, {}).get('enabled', True)):
-            return None
-        owner = session.get(AppSetting, OWNER_KEY)
-        if owner is not None and owner.value.get('owner') != 'main':
-            return None
-        at = now()
-        start = lifecycle.daily_start(at)
-        if at < start:
-            return None
-        row = session.get(AppSetting, _alert_key(sid), with_for_update=True)
-        if row is not None:
-            value = row.value
-            if _alert_waiting(value, at):
-                return None
-            if value.get('day') == start.date().isoformat() and value.get('status') in (
-                    'completed', 'empty', 'review'):
-                return None
-        state = session.get(SourceState, sid)
-        if state is None:
-            raise FetchError('Source missing from the database. Check sync-sources.')
-        if state.active_run_id is not None:
-            return None  # insert_only also checks under a source lock before writing.
-        if row is None:
-            row = AppSetting(key=_alert_key(sid))
-            session.add(row)
-        token = uuid4().hex
-        row.value = dict(day=start.date().isoformat(), status='running', claim=token,
-                         started_utc=at.isoformat(),
-                         wait_until_utc=(at + timedelta(seconds=cfg.lease_seconds)).isoformat())
-        return token
+def show_direct_schedule(db, cfg):
+    report = direct_status(db, cfg)
+    print('Main worker | direct HTTPS | AusTender RSS and Victoria open search', flush=True)
+    print('Daily collection from 14:00 Asia/Dhaka' if cfg.daily_collection else
+          'Daily collection disabled. Source intervals apply.', flush=True)
+    if report['owner'] != 'main':
+        print('These two sources are not assigned to the main worker.', flush=True)
+    if not cfg.retention_days:
+        print('Retention disabled (0 days).', flush=True)
+    else:
+        print(f'Retention: {cfg.retention_days} days', flush=True)
+    for sid, entry in report['sources'].items():
+        parts = [sid, entry['state']]
+        if entry.get('eligible_from'):
+            parts.append('eligible from ' + entry['eligible_from'])
+        parts.append('last success ' + (entry.get('last_success') or 'never'))
+        if entry.get('last_error'):
+            parts.append('last error ' + entry['last_error'])
+        print(' | '.join(parts), flush=True)
+    for sid, entry in report['sources'].items():
+        if entry['enabled']:
+            if not entry['registered']:
+                raise FetchError(f'{sid} is missing from the database. Check sync-sources.')
+            direct_reader()._validate_source(cfg.sources[sid])
+    print('Schedule check complete. No live requests.', flush=True)
 
 
-def _finish_alert(db, sid, token, result):
-    from app.models_v2 import AppSetting
-    with db.transaction() as session:
-        row = session.get(AppSetting, _alert_key(sid), with_for_update=True)
-        if row is None or row.value.get('claim') != token:
-            log.warning('Alert scan %s lost its claim. Leaving newer status intact.', sid)
-            return
-        at = now()
-        final = dict(day=row.value['day'], started_utc=row.value['started_utc'],
-                     finished_utc=at.isoformat(), **result)
-        if result['status'] == 'failed':
-            final['wait_until_utc'] = (at + ALERT_RETRY).isoformat()
-        row.value = final
-
-
-def _scan_alerts(db, cfg, sid):
-    token = _claim_alert(db, cfg, sid)
-    if not token:
-        return
-    result = {'status': 'failed'}
-    try:
-        settings_service.heartbeat(db, 'collecting', sid)
-        try:
-            reader = import_module('live_tenders')
-        except (ImportError, SystemExit):
-            raise FetchError('Check live_tenders.py, local_tenders.py and their dependencies.') from None
-        if not callable(getattr(reader, 'run_alert_import', None)):
-            raise FetchError('Deploy the version of live_tenders.py with alert support.')
-        report = reader.run_alert_import(cfg, sid, db=db)
-        counts = {key: int(report[key]) for key in ALERT_COUNTS}
-        if counts['rejected_messages'] or counts['conflicting_notices']:
-            status = 'review'
-        else:
-            status = 'completed' if counts['messages'] else 'empty'
-        result = dict(status=status, **counts)
-        level = logging.WARNING if status != 'completed' else logging.INFO
-        log.log(level, 'Supplier alerts %s | %s', sid, result)
-    except Exception as exc:
-        log.error('Supplier alerts %s failed. Retry in 15 minutes within the daily window. %s',
-                  sid, safe_error(exc))
-    finally:
-        try:
-            _finish_alert(db, sid, token, result)
-        finally:
-            settings_service.heartbeat(db, 'idle')
-
-
-def run_due_alerts(db, cfg):
-    """One scan per configured source from 14:00 Dhaka, even after a portal 403."""
-    if not sys.platform.startswith('linux'):
-        return
-    at = now()
-    if at < lifecycle.daily_start(at):
-        return
-    for sid in ALERT_PREFIX:
-        source = cfg.sources.get(sid)
-        if not source or not source.enabled or _alert_config(sid) == 'not configured':
-            continue
-        try:
-            _scan_alerts(db, cfg, sid)
-        except Exception as exc:
-            log.error('Alert scheduler %s: %s', sid, safe_error(exc))
+def probe_portal(cfg, sid, *, browser=False, capture=None):
+    cfg = replace(cfg, electrical_ingest=True, geo_checks_per_run=0)
+    if browser:
+        return browser_adapter().preview(cfg, sid)
+    reader = direct_reader()
+    if capture is None:
+        return reader.direct_preview(cfg, sid)
+    source = collector.source_for(cfg, sid)
+    return collector.probe(cfg, sid, capture=capture, adapter=reader.DirectSource(source))
 
 
 def print_json(data):
@@ -283,20 +262,22 @@ def parser():
     sub=p.add_subparsers(dest='command',required=True)
     for name in ['init','sync-sources','sources','fetch-all','serve','stats']:
         sub.add_parser(name)
-    sub.add_parser('alert-status', help='Read supplier alert settings and last scan counts without opening mail')
+    sub.add_parser('direct-status', help='Read scheduling and recent portal results without making live requests')
     route = sub.add_parser('browser-owner', help='Show or assign scheduled AusTender and Victoria collection')
     route.add_argument('owner', nargs='?', choices=OWNERS)
     worker = sub.add_parser('worker', help='Schedule enabled sources assigned to this worker')
     worker.add_argument('--browser-only', action='store_true',
                         help='Windows only. Collect AusTender and Victoria without running VPS maintenance.')
-    worker.add_argument('--brave', action='store_true', help='Compatibility flag. Browser selection is automatic.')
-    worker.add_argument('--check', action='store_true', help='Check browser configuration and schedule without starting a worker')
+    worker.add_argument('--brave', action='store_true', help='Use the existing browser locally. Linux main workers always use direct HTTPS.')
+    worker.add_argument('--check', action='store_true', help='Check the reader and schedule without starting a worker')
     retention = sub.add_parser('retention', help='Preview expired non-favourites')
     retention.add_argument('--apply', action='store_true', help='Delete listed eligible records')
     sub.add_parser('schema-status',help='Read-only database table, column and index check')
     probe=sub.add_parser('probe',help='Test public feed without connecting to MySQL')
     probe.add_argument('source_id')
-    probe.add_argument('--brave', action='store_true', help='Compatibility flag for AusTender and Victoria browser previews')
+    reader = probe.add_mutually_exclusive_group()
+    reader.add_argument('--direct', action='store_true', help='Direct HTTPS (default for AusTender and Victoria)')
+    reader.add_argument('--brave', '--browser', action='store_true', help='Explicit browser preview for AusTender or Victoria')
     probe.add_argument('--save',action='store_true',help='Use the direct HTTP probe and save raw public feed pages to probe-output/')
     fetch=sub.add_parser('fetch',help='Fetch and save one source immediately')
     fetch.add_argument('source_id')
@@ -332,20 +313,21 @@ def main():
                 path=directory/f'page-{page:03d}.{ext}'
                 path.write_bytes(body)
                 print(f'Saved {path}',flush=True)
-            if args.brave and args.source_id not in BROWSER_SOURCES:
-                raise ValueError('Browser previews are available only for austender and vic_tenders.')
+            if (args.brave or args.direct) and args.source_id not in DIRECT_SOURCES:
+                raise ValueError('Reader selection is available only for austender and vic_tenders.')
             if args.brave and args.save:
                 raise ValueError('The browser preview does not save raw pages.')
-            if args.source_id in BROWSER_SOURCES and not args.save:
-                print_json(browser_adapter().preview(cfg, args.source_id))
+            if args.source_id in DIRECT_SOURCES:
+                print_json(probe_portal(cfg, args.source_id, browser=args.brave,
+                                        capture=capture if args.save else None))
             else:
                 print_json(collector.probe(cfg,args.source_id,capture=capture if args.save else None))
             return 0
         db=Database(cfg)
         if args.command not in ('init', 'sync-sources', 'schema-status'):
             cfg=settings_service.effective_config(db,cfg)
-        if args.command=='alert-status':
-            print_json(alert_status(db, cfg))
+        if args.command=='direct-status':
+            print_json(direct_status(db, cfg))
         elif args.command=='browser-owner':
             if args.owner:
                 if args.owner == 'windows':
@@ -410,7 +392,7 @@ def main():
         elif args.command=='job':
             print_json(queries.get_run(db,args.id))
         elif args.command=='fetch':
-            result=collector.collect(db,cfg,args.source_id)
+            result=collect_manual(db,cfg,args.source_id)
             print_json(result)
             return int(result['status']!='succeeded')
         elif args.command=='fetch-all':
@@ -418,7 +400,7 @@ def main():
             for source in cfg.sources.values():
                 if source.enabled:
                     try:
-                        result=collector.collect(db,cfg,source.id)
+                        result=collect_manual(db,cfg,source.id)
                     except BusyError as exc:
                         result={'source_id':source.id,'status':'busy','error':str(exc)}
                     except Exception as exc:
@@ -432,20 +414,21 @@ def main():
                 raise ValueError('--browser-only requires a Windows desktop with Brave.')
             owner = browser_owner(db)
             print(f'AusTender and Victoria scheduled owner: {owner}', flush=True)
-            if not local and args.check:
-                for sid, info in alert_status(db, cfg)['sources'].items():
-                    print(f"{sid} | supplier alerts | {info['mode']} | {info['configuration']}", flush=True)
+            use_browser = local or (args.brave and sys.platform in ('win32', 'darwin'))
             if local and owner != 'windows' and not args.check:
                 raise ValueError('First assign these sources with python -m app.cli browser-owner windows')
             try:
                 if args.check or local or owner == 'main':
-                    show_browser_schedule(db, cfg)
+                    if use_browser:
+                        show_browser_schedule(db, cfg)
+                    else:
+                        show_direct_schedule(db, cfg)
             except FetchError as exc:
                 if args.check or local:
                     raise
                 # Report the problem now. Each due job also records its failure
                 # with the normal retry delay, without blocking the other sources.
-                log.error('Browser setup: %s. Other collectors will continue.', safe_error(exc))
+                log.error('Portal setup: %s. Other collectors will continue.', safe_error(exc))
             if args.check:
                 return 0
             base_cfg=settings()
@@ -453,7 +436,6 @@ def main():
             log.info('%s started; poll=%ds. Ctrl+C stops it.',
                      'Windows browser-only scheduler' if local else 'Main scheduler', poll)
             next_cleanup=next_retention=0
-            next_alert_check = 0
             while True:
                 try:
                     cfg=settings_service.effective_config(db,base_cfg)
@@ -478,7 +460,7 @@ def main():
                         try:
                             if not local:
                                 settings_service.heartbeat(db,'collecting',source_id)
-                            collect_due_source(db, cfg, source_id)
+                            collect_due_source(db, cfg, source_id, browser=use_browser)
                         except BusyError:
                             log.info('Source %s already running',source_id)
                         except Exception as exc:
@@ -486,12 +468,6 @@ def main():
                         finally:
                             if not local:
                                 settings_service.heartbeat(db,'idle')
-                    # Browser jobs have released their leases. Do not use due_sources
-                    # for mail, as provider backoff can extend beyond the daily window.
-                    if (not local and time.monotonic() >= next_alert_check
-                            and sys.platform.startswith('linux')):
-                        next_alert_check = time.monotonic() + 60
-                        run_due_alerts(db, cfg)
                     if not local and time.monotonic() >= next_retention:
                         next_retention=time.monotonic()+60
                         report=lifecycle.daily_cleanup(db,cfg)
