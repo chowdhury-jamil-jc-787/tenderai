@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       check_only:
-        description: 'Check live AusTender and Victoria access on the current VPS without deploying'
+        description: 'Check live AusTender, Victoria and supplier alerts on the VPS without deploying'
         type: boolean
         required: false
         default: false
@@ -58,8 +58,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          if git ls-files | grep -E '(^|/)(\.env($|\.)|\.venv/|probe-output/|__pycache__/|\.pytest_cache/|[^/]+\.(pem|key|pyc|sqlite|sqlite3|db)$)' | grep -vE '(^|/)\.env\.example$'; then
-            echo 'Remove private or generated files from Git.'
+          # Do not print matching paths. Message filenames may contain private data.
+          if ! git ls-files -z | python3 -c '
+          import re, sys
+          paths = sys.stdin.buffer.read().split(b"\0")
+          deny = re.compile(rb"(^|/)(\.env($|\.)|\.venv/|probe-output/|__pycache__/|\.pytest_cache/|maildir/|[^/]+\.(env|eml|mbox|msg|pem|key|pyc|sqlite|sqlite3|db)$)", re.I)
+          if any(deny.search(path) and path.split(b"/")[-1] != b".env.example" for path in paths):
+              sys.exit("Remove private configuration, mail or generated files from Git.")
+          '; then
             exit 1
           fi
 
@@ -100,6 +106,84 @@ jobs:
           if not (options['headless'] and options['chromium_sandbox']):
               raise SystemExit('Expected sandboxed headless Chromium on Linux')
           print('PASS: browser worker imports and Linux configuration')
+          PY
+
+      - name: Test both supplier alerts and scheduler in isolation
+        shell: bash
+        env:
+          DATABASE_URL: 'sqlite://'
+          ENV_FILE: .env.example
+        run: |
+          set -euo pipefail
+          python live_tenders.py --check-alerts
+          python - <<'PY'
+          import os
+          import secrets
+          from dataclasses import replace
+          from datetime import datetime, timedelta
+          from email.message import EmailMessage
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from unittest.mock import patch
+          from sqlalchemy import select
+          from app import cli
+          from app.config import Settings
+          from app.db import Database
+          from app.models import SourceState, Tender
+          from app.services import collector
+          import live_tenders as live
+
+          os.environ.update(API_ADMIN_KEY=secrets.token_urlsafe(40), API_READ_KEY=secrets.token_urlsafe(40))
+          cfg = Settings.load()
+          if str(cfg.database_url) != 'sqlite://':
+              raise SystemExit('Alert tests require in-memory SQLite')
+          cfg = replace(cfg, retention_days=10, geo_checks_per_run=0, sources={
+              sid: replace(src, enabled=sid in cli.BROWSER_SOURCES) for sid, src in cfg.sources.items()
+          })
+          db = Database(cfg)
+          db.initialize()
+          collector.sync_sources(db, cfg)
+          start = datetime(2026, 1, 5, 8)  # 14:00 in Dhaka, stored as UTC.
+          links = {
+              'austender': 'https://www.tenders.gov.au/Atm/Show/00000000-0000-0000-0000-000000000001',
+              'vic_tenders': 'https://www.tenders.vic.gov.au/tender/view?id=1',
+          }
+          with TemporaryDirectory() as tmp, patch.object(cli, 'now') as clock, patch.object(live, 'now', return_value=start), patch.object(live.local, 'now', return_value=start):
+              for sid, link in links.items():
+                  folder = Path(tmp) / sid
+                  folder.mkdir(mode=0o700)
+                  prefix = cli.ALERT_PREFIX[sid]
+                  os.environ[prefix + '_DIR'] = str(folder)
+                  os.environ[prefix + '_FROM'] = 'fixture@example.invalid'
+                  msg = EmailMessage()
+                  msg['From'] = os.environ[prefix + '_FROM']
+                  msg['Subject'] = 'New tender'
+                  reference = 'ATM ID: CI01' if sid == 'austender' else 'RFx Number: CI02'
+                  msg.set_content(f'{reference}\nTitle: Electrical lighting\nOpened: 02/01/2026\n'
+                                  f'Closing: 25/01/2026\nUNSPSC: 39000000 Electrical\n{link}')
+                  (folder / 'notice.eml').write_bytes(msg.as_bytes())
+                  with db.transaction() as session:
+                      state = session.get(SourceState, sid)
+                      state.last_error = 'HTTP 403'
+                      state.next_fetch_at = start + timedelta(days=2)
+              clock.return_value = start - timedelta(seconds=1)
+              cli.run_due_alerts(db, cfg)
+              assert all(row['last_scan'] is None for row in cli.alert_status(db, cfg)['sources'].values())
+              clock.return_value = start
+              cli.run_due_alerts(db, cfg)
+              cli.run_due_alerts(db, cfg)
+              status = cli.alert_status(db, cfg)
+              assert status['owner'] == 'main'
+              with db.transaction() as session:
+                  assert sorted(session.scalars(select(Tender.source_id))) == sorted(links)
+                  for sid in links:
+                      scan = status['sources'][sid]['last_scan']
+                      assert scan['status'] == 'completed' and scan['inserted'] == 1
+                      state = session.get(SourceState, sid)
+                      assert state.last_error == 'HTTP 403' and state.last_success_at is None
+                      assert state.next_fetch_at == start + timedelta(days=2)
+          db.engine.dispose()
+          print('PASS: both alert imports, daily scheduling, duplicate prevention and portal backoff')
           PY
 
       - name: Run automated tests
@@ -248,33 +332,199 @@ jobs:
 
           remote="$VPS_USERNAME@$VPS_HOST"
 
-          # Manual diagnostics use the installed code. No upload, migration or restart.
-          if [[ "$CHECK_ONLY" == true ]]; then
-            ssh -p "$VPS_SSH_PORT" "${opts[@]}" "$remote" 'bash -s' <<'REMOTE_CHECK'
+          # Diagnostics are separate from installation and rollback. Only fixed labels,
+          # times and counts are allowed into the Actions report. Never forward mailbox,
+          # journal, portal or database error text to the runner.
+          verify_vps() {
+            local rc=0 report
+            if [[ "$CHECK_ONLY" == true ]]; then
+              echo '## Read-only check of the installed VPS' >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo '## Post-deployment VPS check' >> "$GITHUB_STEP_SUMMARY"
+            fi
+            report=$(ssh -p "$VPS_SSH_PORT" "${opts[@]}" "$remote" 'bash -s' <<'REMOTE_CHECK'
           #!/usr/bin/env bash
           set -euo pipefail
           cd /home/ampecportal/tenderai.ampecportal.com
           export ENV_FILE=/home/ampecportal/.tender-api.env
           export PYTHONDONTWRITEBYTECODE=1
-          [[ $(id -un) == ampecportal && -r "$ENV_FILE" ]]
-          .venv/bin/python -m app.cli worker --check
-          failed=0
-          for source in austender vic_tenders; do
-            echo "Read-only live probe: $source"
-            # Do not copy portal content, response bodies or notice titles to Actions.
-            if ! .venv/bin/python -m app.cli probe "$source" | awk '
-              /^(AusTender|Victoria)( detail)? \| HTTP [0-9][0-9][0-9]$/ ||
-              /^  "(received|eligible)": [0-9]+,$/ ||
-              /^  "database_changes": false$/ { print }
-              /^  "warnings": \[$/ { print "The listing returned warnings. Check detail access." }
-            '; then
-              echo "Live probe failed for $source. No data was saved."
-              failed=1
-            fi
-          done
-          exit "$failed"
+          [[ $(id -un) == ampecportal && -r "$ENV_FILE" && ! -L "$ENV_FILE" ]]
+          [[ $(stat -c '%a' "$ENV_FILE") == 600 ]]
+          /usr/bin/systemctl is-active --quiet tender-api.service
+          /usr/bin/systemctl is-active --quiet tender-worker.service
+          .venv/bin/python -u - <<'PY'
+          import contextlib
+          import io
+          import json
+          import logging
+          import re
+          import subprocess
+          import sys
+          from datetime import date, timedelta, timezone
+          from app import cli
+          from app.config import settings
+          from app.db import Database
+          from app.models import SourceState, now
+          from app.services import lifecycle, settings_service
+          import live_tenders as live
+
+          logging.disable(logging.CRITICAL)
+          issues = False
+          portal_failure = False
+          critical = False
+
+          def line(level, label, message):
+              global issues
+              print(f'- **{label}** {level} — {message}')
+              if level != 'PASS':
+                  issues = True
+
+          def stamp(at):
+              if at is None:
+                  return 'never'
+              return at.replace(tzinfo=timezone.utc).astimezone(lifecycle.DHAKA).strftime('%Y-%m-%d %H:%M Dhaka')
+
+          def run_cli(*args, timeout=60):
+              return subprocess.run([sys.executable, '-m', 'app.cli', *args], stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, text=True, errors='replace', timeout=timeout)
+
+          def check_portal(sid, name, source, state, owner):
+              if not source or not source.enabled or owner != 'main':
+                  line('SKIP', name, 'VPS collection is disabled or assigned elsewhere.')
+                  return False
+              at = now()
+              if state is None:
+                  line('FAIL', name, 'Missing source registration.')
+                  return False
+              history = f'Last successful scheduled or manual feed fetch {stamp(state.last_success_at)}.'
+              if state.active_run_id is not None:
+                  active = state.lease_until and state.lease_until > at
+                  line('WAIT', name, ('Worker is collecting. ' if active else 'Pending worker lease recovery. ') + history)
+                  return False
+              if state.last_error and state.next_fetch_at and state.next_fetch_at > at:
+                  error = 'HTTP 403' if '403' in state.last_error else 'previous fetch failed'
+                  line('WAIT', name, f'{error}, retry no earlier than {stamp(state.next_fetch_at)}. {history}')
+                  return False
+              probe = run_cli('probe', sid, timeout=240)
+              # The CLI writes progress followed by a single JSON result.
+              status = re.search(r'^(?:AusTender|Victoria) \| HTTP ([0-9]{3})$', probe.stdout, re.M)
+              http = 'HTTP ' + status[1] if status else 'no HTTP status'
+              if probe.returncode:
+                  line('FAIL', name, f'Live probe failed ({http}). {history}')
+                  return False
+              pos = probe.stdout.rfind('\n{')
+              data = json.loads(probe.stdout[pos+1:])
+              if (data.get('source_id') != sid or data.get('database_changes') is not False
+                      or http != 'HTTP 200' or type(data.get('received')) is not int
+                      or type(data.get('eligible')) is not int):
+                  line('FAIL', name, 'Unexpected probe result.')
+                  return False
+              warnings = len(data.get('warnings') or [])
+              line('WARN' if warnings else 'PASS', name,
+                   f"Live {http}, received {data['received']}, eligible {data['eligible']}, warnings {warnings}. {history}")
+              return True
+
+          def check_mail(sid, name, info, cfg):
+              mode = info['mode']
+              if mode != 'scheduled':
+                  reason = mode if mode in ('not configured', 'incomplete', 'source disabled') else 'inactive on this VPS'
+                  line('WARN', name, 'Email ' + reason + '. No folder preview.')
+                  return
+              scan = info['last_scan']
+              previous = 'No scheduled scan recorded.'
+              if scan:
+                  status = scan.get('status')
+                  if status not in ('completed', 'empty', 'failed', 'running', 'review'):
+                      status = 'unknown'
+                  day = date.fromisoformat(scan['day'])
+                  previous = f"Last scan {day} {status}, inserted {int(scan.get('inserted', 0))}."
+              # db=None selects preview mode. Email imports belong exclusively to the worker.
+              with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                  counts = live.run_alert_import(cfg, sid, db=None)
+              msg, bad, conflicts, eligible = (int(counts[key]) for key in
+                  ('messages', 'rejected_messages', 'conflicting_notices', 'eligible'))
+              at = now()
+              window = lifecycle.daily_start(at)
+              if at < window:
+                  window -= timedelta(days=1)
+              clean = (msg and not bad and not conflicts and scan and scan.get('status') == 'completed'
+                       and day == window.date())
+              line('PASS' if clean else 'WARN', name,
+                   f'Folder preview {msg} messages, {eligible} eligible, {bad} rejected, {conflicts} conflicts. {previous}')
+
+          def verify():
+              global portal_failure, critical
+              cfg = settings()
+              db = Database(cfg)
+              try:
+                  cfg = settings_service.effective_config(db, cfg)
+                  if run_cli('worker', '--check').returncode:
+                      line('FAIL', 'Worker', 'Browser schedule check failed.')
+                      critical = True
+                  health = settings_service.worker_status(db, cfg)
+                  if not health.get('healthy'):
+                      line('FAIL', 'Worker', 'Missing or stale heartbeat.')
+                      critical = True
+                  else:
+                      line('PASS', 'Services', 'API and worker active, database reachable, heartbeat healthy.')
+                  report = cli.alert_status(db, cfg)
+                  owner = report['owner']
+                  if owner != 'main':
+                      line('FAIL', 'Scheduler', 'Owner is not main. VPS collection is inactive.')
+                      critical = True
+                  else:
+                      line('PASS', 'Scheduler', 'Main VPS worker. Configured email scans start at 14:00 Asia/Dhaka.')
+                  for sid, name in (('austender', 'AusTender'), ('vic_tenders', 'Victoria')):
+                      try:
+                          with db.transaction() as session:
+                              state = session.get(SourceState, sid)
+                              if state:
+                                  session.expunge(state)
+                          if not check_portal(sid, name, cfg.sources.get(sid), state, owner):
+                              portal_failure = True
+                      except Exception:
+                          line('FAIL', name, 'Portal check timed out or returned an invalid result.')
+                          portal_failure = True
+                      try:
+                          check_mail(sid, name + ' alerts', report['sources'][sid], cfg)
+                      except Exception:
+                          line('WARN', name + ' alerts', 'Preview unavailable. Check private folder access and sender settings.')
+              finally:
+                  db.engine.dispose()
+
+          try:
+              verify()
+          except Exception:
+              line('FAIL', 'VPS', 'Unable to verify the installed worker, configuration or database.')
+              critical = True
+          # Distinguish runtime failure, incomplete portal access and optional alert warnings.
+          sys.exit(1 if critical else 20 if portal_failure else 21 if issues else 0)
+          PY
           REMOTE_CHECK
-            echo "VPS listing probes passed. No deployment was performed." >> "$GITHUB_STEP_SUMMARY"
+            ) || rc=$?
+            if [[ -n "$report" ]]; then
+              printf '%s\n' "$report" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+            echo >> "$GITHUB_STEP_SUMMARY"
+            case "$rc" in
+              0) echo 'Both live listing probes passed. Probes did not save notices.' >> "$GITHUB_STEP_SUMMARY" ;;
+              20)
+                echo '::warning::One or both live portal checks failed or were deferred. See the VPS summary.'
+                echo '**Live access remains unverified for at least one source.**' >> "$GITHUB_STEP_SUMMARY"
+                if [[ "$CHECK_ONLY" == true ]]; then return 1; fi
+                ;;
+              21) echo '::warning::Live listings passed with warnings. Review the alert and listing results.' ;;
+              *)
+                echo '::error::VPS verification could not complete. Check the services and production configuration.'
+                echo '**VPS verification failed.**' >> "$GITHUB_STEP_SUMMARY"
+                return 1
+                ;;
+            esac
+          }
+
+          if [[ "$CHECK_ONLY" == true ]]; then
+            echo 'No upload, migration, restart or import requested.' >> "$GITHUB_STEP_SUMMARY"
+            verify_vps
             exit 0
           fi
 
@@ -298,7 +548,6 @@ jobs:
           PORT=18080
 
           SYSTEMCTL=/usr/bin/systemctl
-          JOURNALCTL=/usr/bin/journalctl
 
           API=tender-api.service
           WORKER=tender-worker.service
@@ -353,11 +602,6 @@ jobs:
 
               echo "Deployment failed: exit code $rc"
 
-              sudo -n "$JOURNALCTL" \
-                -u "$API" \
-                -u "$WORKER" \
-                -n 80 \
-                --no-pager || true
 
               local restore_failed=0
 
@@ -620,6 +864,7 @@ jobs:
               print('::warning::Check DAILY_COLLECTION, TENDER_RETENTION_DAYS and ELECTRICAL_INGEST_ONLY in the private VPS file.')
           print(f'VPS settings: daily={cfg.daily_collection}, retention_days={cfg.retention_days}, electrical_only={cfg.electrical_ingest}')
           PY
+            "$stage/build-venv/bin/python" live_tenders.py --check-alerts
             verify_browser "$stage/build-venv/bin/python" prepare
           )
 
@@ -698,6 +943,7 @@ jobs:
           .venv/bin/python -m app.cli init
           .venv/bin/python -m app.cli schema-status
           .venv/bin/python -m app.cli worker --check
+          .venv/bin/python -m app.cli alert-status >/dev/null
 
           # =============================================
           # START API AND WORKER
@@ -716,6 +962,8 @@ jobs:
           import httpx
 
           from app.config import settings
+          from app.db import Database
+          from app.services.settings_service import worker_status
 
           cfg = settings()
           expected_version = '2.0.0'
@@ -777,6 +1025,7 @@ jobs:
               '/api/worker/status',
           )
 
+          heartbeat_db = Database(cfg)
           for attempt in range(12):
               try:
                   with httpx.Client(
@@ -805,6 +1054,9 @@ jobs:
                               print(f'PASS: {endpoint}')
                       elif cfg.read_key and client.get('/api/tenders', headers=headers).status_code != 401:
                           raise RuntimeError('Legacy API key unexpectedly accepted')
+                  # Also verify the worker when legacy API keys are disabled.
+                  if not worker_status(heartbeat_db, cfg).get('healthy'):
+                      raise RuntimeError('Worker heartbeat not ready')
                   break
               except (httpx.HTTPError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                   # Only print controlled messages or exception class names, not
@@ -815,7 +1067,8 @@ jobs:
                       raise RuntimeError('Local API health check failed') from None
                   time.sleep(5)
 
-          print('Local API and database checks passed')
+          heartbeat_db.engine.dispose()
+          print('Local API, worker heartbeat and database checks passed')
 
           with httpx.Client(
               base_url='https://tenderai.ampecportal.com',
@@ -846,11 +1099,6 @@ jobs:
           printf '%s\n' "$SHA" > "$marker"
           mv -f -- "$marker" /home/ampecportal/.tender-deployed-sha
 
-          sudo -n "$JOURNALCTL" \
-            -u "$API" \
-            -u "$WORKER" \
-            -n 40 \
-            --no-pager || true
 
           echo "======================================="
           echo "DEPLOYMENT SUCCESSFUL"
@@ -893,5 +1141,9 @@ jobs:
             echo "Deployed $GITHUB_SHA to https://tenderai.ampecportal.com"
             echo
             echo "Chromium rendered the offline test page and the worker schedule check completed."
-            echo "For live portal access, run this workflow on master with the check-only option selected."
+            echo "The alert parsers passed synthetic checks. The VPS worker handles scheduled imports."
+            echo
           } >> "$GITHUB_STEP_SUMMARY"
+
+          # A provider refusal must not roll back healthy API and worker services.
+          verify_vps
