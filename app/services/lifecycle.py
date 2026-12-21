@@ -21,7 +21,10 @@ def daily_start(at):
 
 
 def release_cutoff(cfg, source_id, at):
-    if not cfg.retention_days or source_id == 'manual':
+    if not cfg.retention_days or source_id in (
+        'manual',
+        'qld_tenders'
+    ):
         return None
     source = cfg.sources.get(source_id)
     if not source:

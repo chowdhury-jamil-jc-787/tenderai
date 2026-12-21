@@ -168,7 +168,7 @@ def schemas():
                    'status': string(enum=['succeeded', 'failed', 'busy']),
                    'result': {**collection, 'nullable': True}, 'error': nullable_text},
                   ('source_id', 'status'))
-    source = obj({'id': string(), 'name': string(), 'format': string(enum=['rss', 'json', 'nt_html', 'wa_html', 'vic_html', 'deferred']),
+    source = obj({'id': string(), 'name': string(), 'format': string(enum=['rss', 'json', 'nt_html', 'wa_html', 'vic_html', 'tas_html', 'qld_json', 'deferred']),
                   'enabled': boolean(), 'website': string(), 'endpoint': nullable_text,
                   'attribution': nullable_text, 'interval_seconds': integer(minimum=60),
                   'availability': string(enum=['structured_endpoint_identified', 'public_html_endpoint_configured', 'deferred_no_verified_api']),

@@ -318,7 +318,7 @@ def main():
             def capture(page,body):
                 directory=Path('probe-output')/args.source_id
                 directory.mkdir(parents=True,exist_ok=True)
-                ext={'rss':'xml','nt_html':'html','vic_html':'html'}.get(cfg.sources[args.source_id].format,'json')
+                ext={'rss':'xml','nt_html':'html','vic_html':'html','wa_html': 'html','tas_html': 'html'}.get(cfg.sources[args.source_id].format,'json')
                 if args.source_id == 'austender' and direct_reader().austender_provider() == 'stipple':
                     ext = 'json'
                 path=directory/f'page-{page:03d}.{ext}'

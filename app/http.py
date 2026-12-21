@@ -107,7 +107,7 @@ class FeedClient:
             raise FetchError('Invalid source URL or DNS resolution failed') from None
 
     @contextmanager
-    def _stream(self, target, headers):
+    def _stream(self, target, headers, method="GET", payload=None):
         """Preserve the direct reader's status checks and provider request IDs."""
         is_aus = self.source.id == "austender" and target.host == _AUS_HOST
         if is_aus and self.cfg.user_agent in _APP_DEFAULTS:
@@ -130,7 +130,7 @@ class FeedClient:
             hooks.insert(0, observe_denial)
         try:
             timeout = min(self.cfg.http_timeout, self.remaining())
-            with self.client.stream("GET", target, headers=headers, timeout=timeout) as response:
+            with self.client.stream(method, target, headers=headers, timeout=timeout, **({"json": payload} if method == "POST" else {})) as response:
                 yield response
         except FetchError as exc:
             if reason is None:
@@ -141,6 +141,12 @@ class FeedClient:
                 hooks.remove(observe_denial)
 
     def get(self, url, accept, validators=None):
+        return self._request(url, accept, validators=validators)
+
+    def post_json(self, url, accept, payload):
+        return self._request(url, accept, method="POST", payload=payload)
+
+    def _request(self, url, accept, validators=None, method="GET", payload=None):
         seen = set()
         for hop in range(6):
             target = self.validate(url)
@@ -157,10 +163,12 @@ class FeedClient:
                 headers = {'Accept': accept}
                 if validators and hop == 0:
                     headers.update(validators)
-                with self._stream(target, headers) as response:
+                with (self._stream(target, headers) if method == 'GET' else self._stream(target, headers, method, payload)) as response:
                     self.remaining()
                     status = response.status_code
                     if status in {301,302,303,307,308}:
+                        if method == 'POST':
+                            raise FetchError('Unexpected redirect from public POST endpoint')
                         location = response.headers.get('location')
                         if not location or hop == 5:
                             raise FetchError('Redirect missing Location or limit exceeded')
