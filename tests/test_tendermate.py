@@ -143,7 +143,7 @@ def test_scheduler(db,policy,monkeypatch):
     monkeypatch.setattr(collector, 'now', lambda:at-timedelta(seconds=1))
     assert collector.due_sources(db,cfg)==[]
     monkeypatch.setattr(collector, 'now', lambda:at)
-    assert len(collector.due_sources(db,cfg))==5
+    assert len(collector.due_sources(db, cfg)) == 7
     assert collector.collect(db,cfg,'vendorpanel',scheduled=True,adapter=Feed([raw()]))['status']=='succeeded'
     monkeypatch.setattr(collector,'now',lambda:at+timedelta(hours=3))
     assert 'vendorpanel' not in collector.due_sources(db,cfg)

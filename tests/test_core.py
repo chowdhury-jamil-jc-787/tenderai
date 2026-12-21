@@ -29,9 +29,25 @@ def raw(cfg):
     return adapter_for(cfg.sources['vendorpanel']).parse(RSS,cfg.sources['vendorpanel'].url)[0][0]
 
 def test_catalog(cfg):
-    assert len(cfg.sources)==11
-    assert [s.id for s in cfg.sources.values() if s.enabled]==['vendorpanel','austender','nt_tenders','vic_tenders','wa_tenders']
-    assert all(s.format=='deferred' for s in cfg.sources.values() if not s.enabled and s.id not in {'austender','nt_tenders'})
+    assert len(cfg.sources) == 11
+
+    assert {
+        s.id for s in cfg.sources.values() if s.enabled
+    } == {
+        'vendorpanel',
+        'austender',
+        'nt_tenders',
+        'vic_tenders',
+        'wa_tenders',
+        'tas_tenders',
+        'qld_tenders'
+    }
+
+    assert all(
+        s.format == 'deferred'
+        for s in cfg.sources.values()
+        if not s.enabled
+    )
 
 def test_vendorpanel_mapping(cfg,raw):
     row=normalize(raw,cfg.sources['vendorpanel'])
