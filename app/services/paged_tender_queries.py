@@ -298,7 +298,11 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
                 filters.append(model.source_id != 'manual')
             if cfg.electrical_ingest:
                 # Do not delete older unrelated rows just to migrate the catalogue.
-                filters.append(or_(model.electrical_relevant.is_(True), model.source_id == 'manual', starred))
+                filters.append(or_(
+                    model.electrical_relevant.is_(True),
+                    model.source_id.in_(['manual', 'qld_tenders']),
+                    starred
+                ))
             time_filter = _published_filter(model, cfg, args, at, published, config['timezone'])
             if time_filter is not None:
                 filters.append(time_filter)

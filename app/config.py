@@ -240,6 +240,8 @@ class Source:
                 'json',
                 'nt_html',
                 'wa_html', 'vic_html',
+                'tas_html',
+                'qld_json',
                 'deferred'
             }:
                 raise ValueError(
@@ -264,6 +266,38 @@ class Source:
                         or obj.timezone != 'Australia/Darwin' or obj.default_status != 'open'
                         or any(h != 'tendersonline.nt.gov.au' for h in obj.allowed_hosts)):
                     raise ValueError('NT HTML adapter requires the fixed category 4 public endpoint')
+
+            if obj.format == 'tas_html':
+                from app.adapters.tas_html import SEARCH_URL, HOST
+
+                if (
+                    obj.id != 'tas_tenders'
+                    or obj.url != SEARCH_URL
+                    or obj.timezone != 'Australia/Hobart'
+                    or obj.default_status != 'open'
+                    or any(host != HOST for host in obj.allowed_hosts)
+                ):
+                    raise ValueError(
+                        'TAS requires the public Open for Bids endpoint'
+                    )
+
+            if obj.format == 'qld_json':
+
+                from app.adapters.qld_json import SEARCH_URL, HOST
+
+                if (
+                    obj.id != 'qld_tenders'
+                    or obj.url != SEARCH_URL
+                    or obj.timezone != 'Australia/Brisbane'
+                    or obj.default_status != 'open'
+                    or any(
+                        host != HOST
+                        for host in obj.allowed_hosts
+                    )
+                ):
+                    raise ValueError(
+                        'QLD requires the public JSON search endpoint'
+                    )
 
             if (
                 type(obj.enabled) is not bool

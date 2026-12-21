@@ -92,7 +92,7 @@ def tender_dict(row, current, detail=False, *, at=None):
         data.update(documents=row.documents,
                     normalization=row.raw_payload.get('normalization', {}),
                     location_details=row.location_details,
-                    detail_source='public_html' if row.source_id in ('nt_tenders','vic_tenders','wa_tenders') else 'structured_feed',
+                    detail_source='public_html' if row.source_id in ('nt_tenders','vic_tenders','wa_tenders','tas_tenders') else 'structured_feed',
                     detail_status='feed_only',
                     specification_documents_available=len(row.documents or []),
                     specification_documents_missing=(max(0, row.specification_document_count-len(row.documents or []))

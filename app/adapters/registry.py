@@ -5,6 +5,8 @@ from app.errors import FetchError
 from app.adapters.nt_html import NTHTMLAdapter
 from app.adapters.wa_html import WAHTMLAdapter
 from app.adapters.vic_html import VICHTMLAdapter
+from app.adapters.tas_html import TASHTMLAdapter
+from app.adapters.qld_json import QLDJSONAdapter
 
 
 def adapter_for(source):
@@ -18,6 +20,10 @@ def adapter_for(source):
         cls = VICHTMLAdapter
     elif source.format=='nt_html' and source.id=='nt_tenders':
         cls=NTHTMLAdapter
+    elif source.format == 'tas_html' and source.id == 'tas_tenders':
+        cls = TASHTMLAdapter
+    elif source.format == 'qld_json' and source.id == 'qld_tenders':
+        cls = QLDJSONAdapter
     else:
         raise FetchError('Source deferred: no verified public structured endpoint')
     return cls(source)

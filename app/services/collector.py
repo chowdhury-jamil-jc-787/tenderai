@@ -250,7 +250,10 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
                     'new': 0, 'updated': 0, 'unchanged': 0}
     records, duplicates = prepare(result, source)
     unique_received = len(records)
-    if cfg.electrical_ingest and source.id != 'nt_tenders':
+    if cfg.electrical_ingest and source.id not in (
+        'nt_tenders',
+        'qld_tenders'
+    ):
         # Do not geocode, cache, record sample text or write unrelated notices.
         records = {k: r for k, r in records.items()
                    if electrical_match(r, SimpleNamespace(categories=()))}
