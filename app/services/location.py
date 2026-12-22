@@ -2,7 +2,9 @@
 
 Gazetteer points are representative locations, not surveyed work footprints.
 Named places are assessed using conservative locality bounds, never a nearest
-name match or the issuing organisation's office address.
+name match or the issuing organisation's office address. Gemini may identify
+a candidate in public tender text. Only a government lookup can confirm the
+automatic location. Driving routes are requested separately for display.
 """
 from __future__ import annotations
 
@@ -10,6 +12,7 @@ import json
 import logging
 import math
 import re
+import time
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
@@ -17,6 +20,7 @@ from app.config import Source
 from app.errors import FetchError
 from app.http import FeedClient
 from app.normalization import plain_text
+from app.services.gemini_location import GeminiLocationService
 
 log = logging.getLogger(__name__)
 
@@ -257,10 +261,44 @@ def unqualified_locality(record):
     return unique[0] if len(unique) == 1 else None
 
 
-class LocationResolver:
-    """One resolver/cache per collection. Network failures abort the run."""
+def verified_site_fields(match):
+    """Return one verified point for the tender columns or ORSRoutesService.
 
-    def __init__(self, cfg, client=None):
+    An unresolved or multi-site result has no single driving destination.
+    No office distance is returned here. Keep this projection separate from
+    caller-owned manual overrides and the cached lookup response.
+    """
+    if not isinstance(match, dict) or match.get('verified') is not True:
+        return None
+    sites = match.get('sites')
+    if not isinstance(sites, (tuple, list)) or len(sites) != 1:
+        return None
+    site = sites[0]
+    state = state_code(match.get('state'))
+    if (not isinstance(site, dict) or state not in STATE_CODES.values()
+            or site.get('precision') == 'multiple'
+            or compact(match.get('country')) not in ('au', 'aus', 'australia')):
+        return None
+    try:
+        lat, lon = coordinate(site.get('latitude'), site.get('longitude'))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not (-45 <= lat <= -9 and 110 <= lon <= 155):
+        return None
+    return {
+        'location_verified': True, 'state': state, 'country': 'Australia',
+        'latitude': lat, 'longitude': lon, 'location_precision': site.get('precision'),
+        'location': match.get('location') or site.get('location'),
+        'suburb': match.get('suburb'), 'postcode': match.get('postcode'),
+        'location_source': 'manual' if match.get('manual') else match.get('location_source'),
+        'location_input_hash': match.get('location_input_hash'),
+    }
+
+
+class LocationResolver:
+    """One resolver per collection. An injected Gemini service is caller-owned."""
+
+    def __init__(self, cfg, client=None, *, gemini=None, deadline=None):
         self.cfg = cfg
         self.client = client if client is not None else FeedClient(cfg, GEO_SOURCE)
         self.owns_client = client is None
@@ -269,13 +307,20 @@ class LocationResolver:
         self.gazetteer_cache = {}
         self.point_suburb_cache = {}
         self._base = None
+        self.gemini = gemini
+        self._owns_gemini = False
+        self.deadline = deadline if deadline is not None else getattr(self.client, 'deadline', None)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *args):
-        if self.owns_client:
-            self.client.__exit__(*args)
+        try:
+            if self._owns_gemini:
+                self.gemini.close()
+        finally:
+            if self.owns_client:
+                self.client.__exit__(*args)
 
     def _json(self, endpoint, params):
         response = self.client.get(endpoint + '?' + urlencode(params), 'application/json')
@@ -591,11 +636,15 @@ class LocationResolver:
             site = candidates[0].strip(' ,.;')
         site = re.sub(r'[, ]+Australia$', '', site, flags=re.I)
         suffix = STATE_SUFFIX.search(site)
+        postcode = suffix[2] if suffix else None
         if suffix:
             if state_code(suffix[1]) != state:
                 return unknown
             site = site[:suffix.start()].strip(' ,')
-        site = re.sub(r'\s+\d{4}$', '', site)
+        post = re.search(r'\s+([0-9]{4})$', site)
+        if post:
+            postcode = post[1]
+            site = site[:post.start()].strip(' ,')
         addr = ADDRESS_PATTERN.fullmatch(site)
         if addr:
             site = addr['suburb']
@@ -607,9 +656,12 @@ class LocationResolver:
         points = {(lat, lon) for name, kind, authority, lat, lon in (results or ())
                   if authority == state and name == compact(site)}
         if len(points) != 1:
-            return unknown
+            return dict(unknown, reason='locality_ambiguous') if points else unknown
         lat, lon = points.pop()
-        return self.project_point(site, state, lat, lon, 'gazetteer_locality')
+        match = self.project_point(site, state, lat, lon, 'gazetteer_locality')
+        if match.get('verified'):
+            match.update(suburb=site, postcode=postcode)
+        return match
 
     def project_point(self, site, state, lat, lon, precision):
         lat, lon = coordinate(lat, lon)
@@ -623,8 +675,162 @@ class LocationResolver:
             result.update(distance_km=d, distance_min_km=d, distance_max_km=d)
         return result
 
-    def resolve(self, record, *, confirmed_locations=None):
-        """Return the mapping consumed by filters.selected(location_match=...)."""
+    def resolve(self, record, *, confirmed_locations=None, allow_gemini=True):
+        """Return a location match without writing to the feed or requesting a route.
+
+        For records already saved in the database, supply their location_details
+        and manual_fields, or disable Gemini when a manual correction exists.
+        The collector may inject a shared GeminiLocationService with a warm cache.
+        """
+        if confirmed_locations is not None:
+            return self._resolve_local(record, confirmed_locations=confirmed_locations)
+
+        details = record.get('location_details')
+        if isinstance(details, dict) and details.get('manual'):
+            return dict(details, location_source='manual')
+        if record.get('location_verified') is True:
+            return self._existing_match(record)
+        site_fields = {'state', 'country', 'location', 'latitude', 'longitude', 'postcode', 'suburb'}
+        if (record.get('location_source') == 'manual' or record.get('source_id') == 'manual'
+                or site_fields.intersection(record.get('manual_fields') or ())
+                or site_fields.intersection(record.get('overrides') or ())):
+            return {'verified': False, 'reason': 'manual_location_pending'}
+
+        country = compact(record.get('country'))
+        if country and country not in ('australia', 'au', 'aus'):
+            return {'verified': False, 'reason': 'outside_australia'}
+        state = state_code(record.get('state'))
+        if state and state not in STATE_CODES.values():
+            return {'verified': False, 'reason': 'state_not_allowed'}
+        location = plain_text(record.get('location')).strip(' ,.;')
+        if MULTIPLE.search(location) or NON_SITE.search(location):
+            return {'verified': False, 'reason': 'site_unconfirmed'}
+        suffix = STATE_SUFFIX.search(re.sub(r'[, ]+Australia$', '', location, flags=re.I))
+        if suffix:
+            explicit = state_code(suffix[1])
+            if state and state != explicit:
+                return {'verified': False, 'reason': 'multiple_or_conflicting_sites'}
+            if not state:
+                state = explicit
+                record = dict(record, state=state)
+
+        title = plain_text(record.get('title')).strip(' ,.;')
+        title_suffix = STATE_SUFFIX.search(title)
+        if state and title_suffix and state_code(title_suffix[1]) != state:
+            return {'verified': False, 'reason': 'multiple_or_conflicting_sites'}
+        description = plain_text(record.get('description'), multiline=True)
+        labels = {compact(SITE_LABEL.sub('', line)) for line in description.splitlines()
+                  if SITE_LABEL.match(line)}
+        if len(labels) > 1 or MULTIPLE.search(title + ' ' + description):
+            return {'verified': False, 'reason': 'multiple_or_conflicting_sites'}
+
+        # Keep the existing rules and their evidence ahead of paid extraction.
+        result = self._resolve_local(record)
+        if result.get('verified'):
+            result.setdefault('location_source', 'government')
+            return result
+        if (not allow_gemini or not getattr(self.cfg, 'gemini_location_ready', False)
+                or result.get('reason') not in {
+                    'site_unconfirmed', 'project_location_not_found',
+                    'state_not_allowed', 'location_not_matched_exactly',
+                    'named_place_state_unverified', 'named_place_not_matched'}):
+            return result
+        if self.deadline is not None and self.deadline - time.monotonic() <= 2:
+            return result
+
+        # A failed exact address must not be silently downgraded to its suburb.
+        if result.get('reason') == 'location_not_matched_exactly':
+            if any(site.number for site in site_candidates(record)):
+                return result
+        if self.gemini is None:
+            self.gemini = GeminiLocationService(self.cfg)
+            self._owns_gemini = True
+        cutoff = self.deadline - 1 if self.deadline is not None else None
+        try:
+            failures = getattr(self.gemini, 'failures', 0)
+            hint = self.gemini.extract(record, deadline=cutoff)
+            if not hint:
+                if getattr(self.gemini, 'failures', 0) > failures:
+                    return dict(result, retry_location=True)
+                return result
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                return result
+            verified = self._verify_hint(record, hint)
+        except (FetchError, ValueError, TypeError, KeyError, OSError) as exc:
+            # A failed optional lookup must leave the original notice available.
+            log.warning('Worksite verification deferred (%s)', type(exc).__name__)
+            return dict(result, retry_location=True)
+        if not verified or not verified.get('verified'):
+            return result
+        return dict(verified, location_source='gemini',
+                    location_input_hash=hint['location_input_hash'],
+                    suburb=hint['suburb'], postcode=hint.get('postcode'))
+
+    def _existing_match(self, record):
+        """Preserve verified points and any bounds established by the operator."""
+        details = record.get('location_details') or {}
+        if isinstance(details, dict) and details.get('verified') and details.get('sites'):
+            return dict(details)
+        try:
+            lat, lon = coordinate(record.get('latitude'), record.get('longitude'))
+        except (ValueError, TypeError, OverflowError):
+            return {'verified': False, 'reason': 'invalid_verified_point'}
+        state = state_code(record.get('state'))
+        if state not in STATE_CODES.values() or record.get('location_precision') == 'multiple':
+            return {'verified': False, 'reason': 'site_unconfirmed'}
+        result = self.project_point(record.get('location'), state, lat, lon,
+                                    record.get('location_precision') or 'verified')
+        if result.get('verified'):
+            for field in ('suburb', 'postcode', 'location_source', 'location_input_hash',
+                          'distance_km', 'distance_min_km', 'distance_max_km'):
+                if record.get(field) is not None:
+                    result[field] = record[field]
+        return result
+
+    def _verify_hint(self, record, hint):
+        """Verify the extracted locality independently. Never trust model coordinates."""
+        state = state_code(hint.get('state'))
+        name = compact(hint.get('suburb'))
+        if (state not in STATE_CODES.values() or not SUBURB_PATTERN.fullmatch(name)
+                or SITE_SPLIT.search(name) or NON_SITE.search(name)
+                or state_code(record.get('state')) not in ('', state)):
+            return None
+        # State inferred solely by the model cannot disambiguate two towns
+        # with the same name. Require one national locality in the proposed state.
+        if not re.fullmatch(r'[0-9a-f]{64}', str(hint.get('location_input_hash') or '')):
+            return None
+        if hint.get('state_inferred'):
+            rows = self._gazetteer((name,), LOCALITY_FEATURES)
+            points = {(authority, lat, lon) for label, _, authority, lat, lon in (rows or ())
+                      if label == name}
+            if len(points) != 1 or next(iter(points))[0] != state:
+                return None
+        postcode = hint.get('postcode')
+        if postcode is not None and not re.fullmatch(r'[0-9]{4}', postcode):
+            return None
+        # Preserve the original record. Validate only the extracted worksite,
+        # without letting an unrelated facility in the title take precedence.
+        if state == 'NSW':
+            site = parse_site(hint['location'], state)
+            if not site or site.suburb != name or site.postcode != postcode:
+                return None
+            result = self._resolve_local({}, confirmed_locations=[hint['location']])
+            if result.get('verified') and hint.get('state_inferred') and not site.number:
+                _, lat, lon = next(iter(points))
+                if not self._contains(site, lat, lon):
+                    return None
+            return result
+        # Interstate gazetteer matches are representative locality points.
+        # Never label these as a street-level fix.
+        result = self._interstate({'location': hint['suburb']}, state)
+        if result.get('verified'):
+            # Keep the source postcode as text. The gazetteer verifies locality
+            # and state only, not the street number or postal delivery area.
+            result['postcode_verified'] = False
+        return result
+
+    def _resolve_local(self, record, *, confirmed_locations=None):
+        """Government lookups and deterministic parsing only."""
         def unknown(reason):
             return {'verified':False, 'country':None, 'state':None, 'distance_km':None,
                     'location':None, 'reason':reason}
@@ -686,6 +892,19 @@ class LocationResolver:
                     inferred_locality = True
         if not sites:
             return unknown('project_location_not_found')
+        # CBD routing does not require an office reference. Keep the existing
+        # radius calculations when office coordinates or an address are supplied.
+        if self.cfg.base_latitude is None and not self.cfg.base_address:
+            if len(sites) != 1:
+                return unknown('multiple_or_conflicting_sites')
+            site = sites[0]
+            point = self.lookup(site)
+            if point is None:
+                return unknown('location_not_matched_exactly')
+            result = self.project_point(site.label, site.state, point[0], point[1], point[3])
+            if result.get('verified'):
+                result.update(suburb=site.suburb.title(), postcode=site.postcode)
+            return result
         base = self.base_coordinates()
         matches = []
         for site in sites:
@@ -702,4 +921,7 @@ class LocationResolver:
                 matches[-1]['evidence'] = {'source': GAZETTEER_API,
                     'name': site.suburb.title(), 'locality_bounds_source': SUBURB_API,
                     'distance_basis': 'locality extent bounds'}
-        return self._finish(matches)
+        result = self._finish(matches)
+        if len(sites) == 1 and result.get('verified'):
+            result.update(suburb=sites[0].suburb.title(), postcode=sites[0].postcode)
+        return result

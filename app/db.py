@@ -537,23 +537,27 @@ class Database:
 
     def initialize(self):
 
+        from app import models, models_v2  # register all tables before migration
         from app.models import Tender, SourceState, tender_model_for_source
-        from app import models_v2  # register additive tables
 
         table = Tender.__table__
+        route_columns = getattr(models, 'WORKSITE_ROUTE_COLUMNS', ())
+        if not route_columns or not hasattr(models, 'NTTender'):
+            raise ValueError('Update app/models.py before running init')
 
-        required = LOCATION_COLUMNS + MATCH_COLUMNS
-
-        # Ensure the latest models.py is installed.
-
-        if any(
-            name not in table.c
-            for name in required
-        ):
-
-            raise ValueError(
-                'Update app/models.py before running init'
-            )
+        # Both models use TenderColumns. Check the migration contract before
+        # issuing any DDL, including when one table is already up to date.
+        tender_tables = (table, models.NTTender.__table__)
+        required = LOCATION_COLUMNS + MATCH_COLUMNS + route_columns
+        for target in tender_tables:
+            missing = set(required).difference(target.c.keys())
+            if missing:
+                raise ValueError(
+                    f'Update app/models.py before running init. '
+                    f'{target.name} lacks {", ".join(sorted(missing))}'
+                )
+            if any(not target.c[name].nullable for name in route_columns):
+                raise ValueError('Worksite and route migration columns must be nullable')
 
         # Find the new classification index.
 
@@ -610,6 +614,18 @@ class Database:
                 connection,
                 table
             )
+
+            # Older installations can have independent shared and NT tables.
+            # Leave unmeasured routes NULL. Neither the office distance nor a
+            # straight-line CBD estimate is a substitute for a driving route.
+            # Inspect each table independently to resume a partial upgrade.
+            for target in tender_tables:
+                self._add_missing_columns(
+                    connection,
+                    target,
+                    route_columns,
+                    f'Worksite and CBD driving route ({target.name})',
+                )
 
             # Add classification columns.
 

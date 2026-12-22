@@ -1,13 +1,19 @@
 """Cross-source regressions using isolated SQLite, no remote credentials or network."""
+import json
 from dataclasses import replace
 from datetime import datetime, timedelta
-from sqlalchemy import select, func
+from functools import partial
+
+import httpx
 import pytest
+from sqlalchemy import select, func
 
 from app.main import create_app
 from app.models import Tender, NTTender, SourceState, now
 from app.models_v2 import Favourite, Opportunity, TenderRevision
 from app.services import collector, lifecycle, opportunities as ops
+from app.services.gemini_location import GeminiLocationService
+from app.services.ors_routes import ATTRIBUTION, ORSRoutesService
 from app.services.location import LocationResolver
 from app.services.paged_tender_queries import mobile_page
 from app.adapters.registry import adapter_for
@@ -152,19 +158,183 @@ def test_scheduler(db,policy,monkeypatch):
     assert 'vendorpanel' in collector.due_sources(db,cfg)
 
 
-def test_national_cbd(db,policy,monkeypatch):
-    cfg=replace(policy,geo_checks_per_run=3,base_latitude=-33.8,base_longitude=151.1)
-    def fake(self,names,kinds):
-        if names[0]=='Albany':
-            return [('albany','locality','WA',-35.02,117.88)]
+@pytest.fixture
+def driving(policy, monkeypatch):
+    """Keep the real route builder, unit conversions and response parser offline."""
+    cfg = replace(policy, ors_enabled=True, ors_api_key='offline-routes',
+                  gemini_location_enabled=False)
+    calls = []
+
+    def block_http(self, request):
+        pytest.fail('Unexpected live request during an offline tender test')
+
+    def respond(request):
+        assert request.method == 'POST'
+        assert str(request.url) == 'https://api.heigit.org/openrouteservice/v2/directions/driving-car'
+        assert request.headers['Authorization'] == cfg.ors_api_key
+        body = json.loads(request.content)
+        assert body == dict(coordinates=body['coordinates'], units='m', instructions=False, geometry=False)
+        start, end = (dict(longitude=lon, latitude=lat) for lon, lat in body['coordinates'])
+        calls.append((start, end))
+        # Synthetic provider values, deliberately distinct from office distances.
+        if start == end:
+            metres, seconds = 0, 0
+        elif end == {'latitude': -35.02, 'longitude': 117.88}:
+            metres, seconds = 418250, 16530
+        else:
+            metres, seconds = 12450, 930
+        return httpx.Response(200, json={'routes': [
+            {'summary': {'distance': metres, 'duration': seconds}}
+        ]})
+
+    monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', block_http)
+    monkeypatch.setattr(ops, 'ORSRoutesService', partial(
+        ORSRoutesService, transport=httpx.MockTransport(respond)))
+    return cfg, calls
+
+
+def _page(client, cfg, method, **args):
+    auth = headers(cfg.read_key)
+    if method == 'get':
+        response = client.get(ROUTE, headers=auth, query_string=args)
+    else:
+        response = client.post(ROUTE, headers=auth, json=args)
+    assert response.status_code == 200, response.json
+    assert b'offline-routes' not in response.data and b'offline-gemini' not in response.data
+    return response.json
+
+
+def _cbd_point(state):
+    return {key: ops.CBD[state][key] for key in ('latitude', 'longitude')}
+
+
+@pytest.mark.parametrize('method', ['get', 'post'])
+def test_national_cbd(db, driving, monkeypatch, method):
+    cfg, calls = driving
+    cfg = replace(cfg, geo_checks_per_run=3, base_latitude=-33.8, base_longitude=151.1)
+
+    def fake(self, names, kinds):
+        if names[0] == 'Albany':
+            return [('albany', 'locality', 'WA', -35.02, 117.88)]
         return []
-    monkeypatch.setattr(LocationResolver,'_gazetteer',fake)
-    collect(db,cfg,[raw('A',state='WA',location='Albany WA'),raw('B',state='WA',location='Peel, Perth')],'wa_tenders')
-    rows={r['external_id']:r for r in mobile_page(db,cfg,{})['results']}
-    assert rows['A']['cbd_name']=='Perth CBD'
-    assert 380<rows['A']['distance_from_cbd_km']<410
-    assert rows['A']['office_distance_km']>3000
-    assert rows['B']['distance_from_cbd_km'] is None
+
+    monkeypatch.setattr(LocationResolver, '_gazetteer', fake)
+    collect(db, cfg, [raw('A', state='WA', location='Albany WA'),
+                      raw('B', state='WA', location='Peel, Perth')], 'wa_tenders')
+    client = create_app(cfg, db).test_client()
+    summary = _page(client, cfg, method, summary_only=True)
+    assert summary['tab_counts']['opening'] == 2 and 'results' not in summary
+    assert calls == []
+
+    page = _page(client, cfg, method, source_id='wa_tenders')
+    rows = {r['external_id']: r for r in page['results']}
+    assert set(rows) == {'A', 'B'}
+    assert calls == [(_cbd_point('WA'), {'latitude': -35.02, 'longitude': 117.88})]
+    site = rows['A']
+    assert site['state'] == 'WA' and site['cbd_name'] == 'Perth CBD'
+    assert site['location_verified'] and site['location_precision'] == 'gazetteer_locality'
+    assert site['route_status'] == 'available' and site['distance_type'] == 'driving'
+    assert site['distance_source'] == site['cbd_distance_origin'] == 'openrouteservice'
+    assert site['distance_from_cbd_km'] == pytest.approx(418.25)
+    assert site['driving_duration_minutes'] == pytest.approx(275.5)
+    assert site['route_attribution'] == ATTRIBUTION and site['route_calculated_at'].endswith('Z')
+    assert 'distance_from_cbd_km' not in site['missing_fields']
+    assert site['office_distance_km'] == site['distance_km'] > 3000
+    assert rows['B']['route_status'] == 'unverified_site'
+    assert rows['B']['distance_from_cbd_km'] is None and rows['B']['driving_duration_minutes'] is None
+    assert 'distance_from_cbd_km' in rows['B']['missing_fields']
+    with db.transaction() as s:
+        saved = s.get(Tender, site['id'])
+        assert saved.distance_from_cbd_km is None and saved.driving_duration_minutes is None
+
+
+@pytest.mark.parametrize('method', ['get', 'post'])
+def test_route_cache_and_shared_limit_on_combined_page(db, driving, method):
+    cfg, calls = driving
+    cfg = replace(cfg, ors_max_calls_per_day=1, ors_cache_seconds=120)
+    collect(db, cfg, [raw('VP1')])
+    with db.transaction() as session:
+        row = session.scalar(select(Tender))
+        row.latitude, row.longitude = -33.85, 151.12
+        row.location_verified, row.location_precision = True, 'address'
+        row.location_details = {'verified': True, 'state': 'NSW'}
+    client = create_app(cfg, db).test_client()
+    for _ in range(2):
+        item = _page(client, cfg, method)['results'][0]
+        assert item['route_status'] == 'available'
+    assert len(calls) == 1
+    with db.transaction() as session:
+        session.scalar(select(Tender)).longitude = 151.18
+    item = _page(client, cfg, method)['results'][0]
+    assert item['route_status'] == 'limited' and len(calls) == 1
+    assert item['distance_from_cbd_km'] is None and item['driving_duration_minutes'] is None
+
+
+@pytest.mark.parametrize('method', ['get', 'post'])
+def test_verified_gemini_site_on_combined_page(db, driving, monkeypatch, method):
+    cfg, calls = driving
+    cfg = replace(cfg, geo_checks_per_run=3, gemini_location_enabled=True,
+                  gemini_api_key='offline-gemini', base_latitude=-33.84575, base_longitude=151.04187)
+
+    def extract(self, notice, timeout):
+        return dict(status='single', evidence_index=0, street='', suburb='Darwin',
+                    state='NT', postcode='0800')
+
+    def gazetteer(self, names, kinds):
+        if names[0].casefold() == 'darwin':
+            return [('darwin', 'locality', 'NT', -12.45, 130.85)]
+        return []
+
+    monkeypatch.setattr(GeminiLocationService, '_request', extract)
+    monkeypatch.setattr(LocationResolver, '_gazetteer', gazetteer)
+    feed = [raw('VP1', 'Electrical upgrade — Darwin NT 0800', None)]
+    first = collect(db, cfg, feed)
+    assert first['gemini_calls'] == first['gemini_verified'] == 1
+    assert collect(db, cfg, feed)['gemini_calls'] == 0
+    assert not calls
+
+    client = create_app(cfg, db).test_client()
+    item, = _page(client, cfg, method, state='NT')['results']
+    assert item['location_source'] == 'gemini' and item['location_verified']
+    assert (item['suburb'], item['state'], item['postcode']) == ('Darwin', 'NT', '0800')
+    assert item['cbd_name'] == 'Darwin CBD' and item['route_status'] == 'available'
+    assert item['distance_from_cbd_km'] == pytest.approx(12.45)
+    assert item['driving_duration_minutes'] == pytest.approx(15.5)
+    assert calls == [(_cbd_point('NT'), {'latitude': -12.45, 'longitude': 130.85})]
+    assert not {'location_details', 'location_input_hash', 'route_input_hash', 'raw_payload'} & item.keys()
+
+
+@pytest.mark.parametrize('method', ['get', 'post'])
+def test_route_budget_keeps_mixed_storage_cursors(db, driving, method):
+    cfg, calls = driving
+    cfg = replace(cfg, ors_max_calls_per_run=1)
+    collect(db, cfg, [raw('VP1'), raw('VP2')])
+    collect(db, cfg, [dict(raw('NT1', state='NT'), categories=['Electrical/Mechanical'])], 'nt_tenders')
+    with db.transaction() as s:
+        shared = list(s.scalars(select(Tender).where(Tender.source_id == 'vendorpanel')))
+        nt = s.scalar(select(NTTender))
+        assert len(shared) == 2 and nt is not None
+        # Tie the publication dates so POST uses combined_id as the tiebreaker.
+        # GET already orders by combined_id, independent of collection timing.
+        for t in shared + [nt]:
+            t.published_at = datetime(2026, 12, 14, 8)
+            t.latitude, t.longitude = (-12.45, 130.85) if t is nt else (-33.85, 151.12)
+            t.location_verified = True
+            t.location_precision = 'address'
+            t.location_details = {'verified': True, 'state': t.state}
+
+    client = create_app(cfg, db).test_client()
+    first = _page(client, cfg, method, limit=3, tab='all')
+    assert first['total'] == 3 and first['count'] == 2 and first['has_more']
+    assert len(calls) == 1 and calls[0][0] == _cbd_point('NSW')
+    assert isinstance(first['next_cursor'], int if method == 'get' else str)
+    last = _page(client, cfg, method, limit=3, tab='all', cursor=first['next_cursor'])
+    assert last['count'] == 1 and last['results'][0]['storage'] == 'nt'
+    assert len(calls) == 2 and calls[1][0] == _cbd_point('NT')
+    assert not last['has_more'] and last['next_cursor'] is None
+    items = first['results'] + last['results']
+    assert len({r['combined_id'] for r in items}) == 3
+    assert all(r['route_status'] == 'available' for r in items)
 
 
 def test_vic_parser_and_shared_storage(db,policy):
@@ -229,17 +399,32 @@ def test_wa_html_details_cache_and_missing_dates(db,policy,monkeypatch):
 
 @pytest.mark.parametrize('state,city', [('NSW','Sydney'),('NT','Darwin'),('ACT','Canberra'),('WA','Perth'),
     ('SA','Adelaide'),('TAS','Hobart'),('VIC','Melbourne'),('QLD','Brisbane')])
-def test_cbd_reference_and_nulls(db,policy,state,city):
-    cfg=ops.CBD[state]
-    row=raw(state,state=state)
-    collect(db,policy,[row])
+def test_cbd_reference_and_nulls(db, driving, state, city):
+    cfg, calls = driving
+    point = _cbd_point(state)
+    collect(db, cfg, [raw(state, state=state)])
     with db.transaction() as s:
-        t=s.scalar(select(Tender))
-        t.location_verified=True
-        t.latitude=cfg['latitude']
-        t.longitude=cfg['longitude']
-    item=mobile_page(db,policy,{})['results'][0]
-    assert city in item['cbd_name'] and item['distance_from_cbd_km']==0
+        t = s.scalar(select(Tender))
+        t.location_verified = True
+        t.location_precision = 'address'
+        t.location_details = {'verified': True, 'state': state, 'sites': [point]}
+        t.latitude = point['latitude']
+        t.longitude = point['longitude']
+
+    # Coincident coordinates alone do not prove a measured zero.
+    disabled = mobile_page(db, replace(cfg, ors_enabled=False), {})['results'][0]
+    assert city in disabled['cbd_name'] and disabled['route_status'] == 'disabled'
+    assert disabled['distance_from_cbd_km'] is None and disabled['driving_duration_minutes'] is None
+    assert 'distance_from_cbd_km' in disabled['missing_fields'] and not calls
+
+    item = mobile_page(db, cfg, {})['results'][0]
+    assert calls == [(point, point)]
+    assert item['state'] == state and city in item['cbd_name']
+    assert (item['cbd_latitude'], item['cbd_longitude']) == (point['latitude'], point['longitude'])
+    assert item['route_status'] == 'available' and item['distance_type'] == 'driving'
+    assert item['distance_source'] == 'openrouteservice'
+    assert item['distance_from_cbd_km'] == item['driving_duration_minutes'] == 0
+    assert 'distance_from_cbd_km' not in item['missing_fields']
     assert item['opening_at'] is None and item['assigned_person'] is None
 
 

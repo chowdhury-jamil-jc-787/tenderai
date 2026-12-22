@@ -165,6 +165,15 @@ class FetchRun(Base):
 # TENDER RECORD
 # =========================================================
 
+# Add these nullable columns to both tender tables during schema upgrades.
+# Existing state, location, coordinates and verification fields remain in use.
+WORKSITE_ROUTE_COLUMNS = (
+    'suburb', 'postcode', 'location_source', 'location_input_hash',
+    'cbd_name', 'distance_from_cbd_km', 'driving_duration_minutes',
+    'distance_source', 'route_input_hash', 'route_calculated_at',
+)
+
+
 class TenderColumns:
 
     # -----------------------------------------------------
@@ -280,6 +289,38 @@ class TenderColumns:
         JSON(none_as_null=True),
         nullable=True
     )
+
+    # -----------------------------------------------------
+    # Worksite details and CBD-to-worksite road travel
+    # -----------------------------------------------------
+
+    # Store Australian postcodes as text to retain leading zeroes (e.g. 0800).
+    # The origin of a location is independent of its verification status.
+    suburb: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    postcode: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    location_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    # Fingerprint of the source fields used to identify the worksite.
+    # Kept separate from the feed hash so unrelated edits can reuse a result.
+    location_input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    # Only store road routes here. Office distances remain in distance_km
+    # and its bounds. Manual opportunity corrections remain in the overrides.
+    # NULL means unavailable. A measured zero is a valid result.
+    cbd_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    distance_from_cbd_km: Mapped[float | None] = mapped_column(Double, nullable=True)
+    driving_duration_minutes: Mapped[float | None] = mapped_column(Double, nullable=True)
+    distance_source: Mapped[str | None] = mapped_column(String(32), nullable=True)
+
+    # Route identity includes the CBD origin, worksite and routing options.
+    # Calculated time uses the same naive UTC convention as other timestamps.
+    route_input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    route_calculated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+    @property
+    def distance_type(self) -> str | None:
+        """Describe the stored road distance without duplicating its type in SQL."""
+        return 'driving' if self.distance_from_cbd_km is not None else None
 
     # -----------------------------------------------------
     # NEW: Tender match classification

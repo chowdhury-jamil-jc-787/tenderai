@@ -5,7 +5,7 @@ from app.services.accounts import ROLES, PERMISSIONS
 
 def extend_spec(spec):
     spec['info'] = {'title':'TEC Tender API V2','version':'2.0.0',
-        'description':'Collect permitted structured feed records into MySQL. Filter dynamically; GET endpoints never call upstream. '
+        'description':'Collect permitted structured feed records into MySQL. Driving lookups may run on read requests. '
             'For human users, POST /api/auth/login with username or email and password, then Authorize using UserToken and the returned access_token (without Bearer). '
             'Legacy integration keys are optional. Public feeds may omit project sites and documents; no authenticated scraping. '
             'Classification is a collection-time snapshot; dynamic query filters are independent.'}

@@ -6,6 +6,7 @@ import base64
 import json
 from datetime import date, datetime, time, timedelta, timezone
 from math import isfinite
+from time import monotonic
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -15,9 +16,9 @@ from sqlalchemy.orm import defer
 from app.models import Tender, SourceState, now
 from app.models_v2 import Opportunity, AppSetting, Favourite, User, TenderRevision, TenderSupplement
 from app.errors import NotFound, BusyError
-from app.normalization import iso, digest, valid_url
+from app.normalization import STATES, iso, digest, valid_url
 from app.services import accounts, queries as q
-from app.services.location import haversine_km
+from app.services.ors_routes import ORSRoutesService, api_fields
 
 # Configurable approximate civic reference points, not authoritative CBD boundaries.
 CBD = {
@@ -34,7 +35,7 @@ DEFAULT_OPTIONS = {'fit_with': ['Ampec', 'TEC', 'IoT', 'Ampec & TEC', 'Under rev
                    'goes_with': [], 'type_of_work': [], 'source': [], 'organisation': [],
                    'state': sorted(CBD), 'assigned_person': [], 'outcome': ['Pending', 'Won', 'Lost']}
 TEXT_LIMITS = {'title': 1024, 'description': 16000, 'reference_no': 255, 'organisation': 512,
-               'state': 80, 'country': 80, 'location': 512, 'source': 120,
+               'state': 80, 'country': 80, 'location': 512, 'suburb': 128, 'postcode': 4, 'source': 120,
                'type_of_work': 512, 'fit_with': 120, 'assigned_person': 120,
                'goes_with': 120, 'notes': 4000, 'cbd_name': 160, 'outcome': 120, 'submission_notes': 4000}
 FIELDS = set(TEXT_LIMITS) | {'opening_at', 'closing_at', 'status', 'tender_url',
@@ -124,6 +125,123 @@ def source_name(t, cfg):
     return 'Manual' if t.source_id == 'manual' else (cfg.sources[t.source_id].name if t.source_id in cfg.sources else t.source_id)
 
 
+_SITE_FIELDS = {'location', 'country', 'state', 'suburb', 'postcode', 'latitude', 'longitude'}
+_ORIGIN_FIELDS = {'cbd_name', 'cbd_latitude', 'cbd_longitude'}
+
+
+def _state_code(value):
+    value = ' '.join(value.split()) if isinstance(value, str) else ''
+    return STATES.get(value.casefold(), value.upper())
+
+
+def _site_fields(t, ov, config, values):
+    """Build a public view without sending HTTP requests or exposing private evidence."""
+    changed = bool(_SITE_FIELDS.intersection(ov))
+    if changed:
+        # A changed address cannot inherit a point or postcode from the old site.
+        lat, lon = ov.get('latitude'), ov.get('longitude')
+        verified = lat is not None and lon is not None
+        precision = 'manual' if verified else None
+        source = 'manual'
+    else:
+        verified = bool(t.location_verified)
+        precision = t.location_precision
+        source = t.location_source
+        # Some list queries defer evidence. Do not lazy-load a JSON column per row.
+        evidence = vars(t).get('location_details')
+        if evidence is not None:
+            if not isinstance(evidence, dict):
+                verified = False
+            else:
+                sites = evidence.get('sites')
+                if (evidence.get('verified') is False
+                        or (evidence.get('state') and _state_code(evidence['state']) != _state_code(t.state))
+                        or (sites is not None and (not isinstance(sites, list) or len(sites) != 1))):
+                    verified = False
+                if evidence.get('manual'):
+                    source = 'manual'
+        lat, lon = (t.latitude, t.longitude) if verified and precision != 'multiple' else (None, None)
+
+    ref = {}
+    if (values['country'] or '').strip().upper() in ('AUSTRALIA', 'AU', 'AUS'):
+        ref = (config['cbd'].get(_state_code(values['state']))
+               or config['cbd'].get(values['state']) or {})
+    if 'cbd_latitude' in ov:
+        ref = {'name': ov.get('cbd_name', 'Custom CBD reference'),
+               'latitude': ov['cbd_latitude'], 'longitude': ov.get('cbd_longitude')}
+    elif 'cbd_name' in ov:
+        ref = {'name': ov['cbd_name']}
+
+    values.update(api_fields(None))
+    values.update(
+        suburb=ov.get('suburb') if changed else t.suburb,
+        postcode=ov.get('postcode') if changed else t.postcode,
+        latitude=lat, longitude=lon, location_verified=verified,
+        location_precision=precision, location_source=source,
+        cbd_name=ref.get('name'), cbd_latitude=ref.get('latitude'),
+        cbd_longitude=ref.get('longitude'), cbd_distance_origin='unknown',
+        office_distance_km=None if changed else t.distance_km,
+    )
+    distance = ov.get('distance_from_cbd_km')
+    if (distance is None and not changed and not _ORIGIN_FIELDS.intersection(ov)
+            and t.distance_source == 'manual' and t.cbd_name == ref.get('name')):
+        distance = t.distance_from_cbd_km
+    if distance is not None:
+        values.update(distance_from_cbd_km=distance, distance_source='manual',
+                      cbd_distance_origin='manual')
+
+
+def _set_route(item, route):
+    """A live result belongs only to this response, never an ORM row or snapshot."""
+    if route is None or item.get('distance_source') == 'manual':
+        return
+    item.update(api_fields(route))
+    item['cbd_distance_origin'] = route['distance_source']
+    item['missing_fields'] = [key for key in item.get('missing_fields', ())
+                              if key != 'distance_from_cbd_km']
+
+
+def add_driving_routes(items, cfg, config, *, db, deadline=None):
+    """Enrich only a selected page of effective records, after closing its SQL session."""
+    if not items or not cfg.ors_ready:
+        return items
+    if deadline is None:
+        deadline = monotonic() + max(2, cfg.ors_timeout_seconds)
+    with ORSRoutesService(cfg, cbd_refs=config['cbd'], db=db) as routes:
+        for item, route in zip(items, routes.compute_many(items, deadline=deadline)):
+            _set_route(item, route)
+            if route is None and routes.limited and routes.route_key(item) in routes.limited:
+                item['route_status'] = 'limited'
+    return items
+
+
+def _distance_page(db, candidates, cfg, config, limit, maximum, include_unknown):
+    """Stop at a full page. Resume before any route deferred by the call budget."""
+    results = []
+    deadline = monotonic() + max(2, cfg.ors_timeout_seconds)
+    seen = {}
+    with ORSRoutesService(cfg, cbd_refs=config['cbd'], db=db) as routes:
+        for index, (item, _, _) in enumerate(candidates):
+            key = routes.route_key(item) if cfg.ors_ready else None
+            if key is not None:
+                if key not in seen:
+                    if seen and (routes.calls >= cfg.ors_max_calls_per_run
+                                 or deadline - monotonic() < 1):
+                        # The next cursor must revisit this candidate with a fresh budget.
+                        return results, index
+                    seen[key] = routes.compute(item, deadline=deadline)
+                _set_route(item, seen[key])
+                if key in routes.limited:
+                    item['route_status'] = 'limited'
+            distance = item['distance_from_cbd_km']
+            within_range = include_unknown if distance is None else distance <= maximum
+            if within_range:
+                results.append(item)
+                if len(results) == limit:
+                    return results, index + 1
+    return results, len(candidates)
+
+
 def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
     at = at or now()
     ov = op.overrides if op else {}
@@ -143,21 +261,7 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
     values['notes'] = ov.get('notes')
     values['submission_notes'] = ov.get('submission_notes')
     values['outcome'] = ov.get('outcome', 'Pending' if op and op.workflow == 'submitted' else None)
-    # Changing a site address or state invalidates the old automatic point.
-    manual_site = 'location' in ov or 'state' in ov or 'country' in ov
-    point = (ov.get('latitude'), ov.get('longitude')) if ('latitude' in ov or manual_site) else (
-        (t.latitude, t.longitude) if t.location_verified else (None, None))
-    ref = (config['cbd'].get(values['state'] or '') or {}) if values['country'] in ('Australia', 'AU', 'AUS') else {}
-    if 'cbd_latitude' in ov:
-        ref = {'name': ov.get('cbd_name', 'Custom CBD reference'), 'latitude': ov['cbd_latitude'], 'longitude': ov['cbd_longitude']}
-    elif 'cbd_name' in ov:
-        # A different named reference without coordinates cannot reuse the old point.
-        ref = {'name': ov['cbd_name']}
-    dist = ov.get('distance_from_cbd_km')
-    dist_origin = 'manual' if dist is not None else 'unknown'
-    if dist is None and all(x is not None for x in (*point, ref.get('latitude'), ref.get('longitude'))):
-        dist = round(haversine_km(ref['latitude'], ref['longitude'], point[0], point[1]), 2)
-        dist_origin = 'calculated_straight_line'
+    _site_fields(t, ov, config, values)
     workflow = op.workflow if op else 'opening'
     seconds = int((deadline - at).total_seconds()) if deadline else None
     values.update(id=t.id, source_id=t.source_id, external_id=t.external_id,
@@ -166,9 +270,7 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
         time_left_seconds=max(0, seconds) if seconds is not None else None,
         is_overdue=seconds is not None and seconds <= 0,
         closing_precision=('date' if len(ov['closing_at']) == 10 else 'datetime') if 'closing_at' in ov else t.closing_precision,
-        latitude=point[0], longitude=point[1], cbd_name=ref.get('name'), cbd_latitude=ref.get('latitude'),
-        cbd_longitude=ref.get('longitude'), distance_from_cbd_km=dist, cbd_distance_origin=dist_origin,
-        office_distance_km=t.distance_km, suggested_fit='TEC' if t.electrical_relevant else None,
+        suggested_fit='TEC' if t.electrical_relevant else None,
         categories=t.categories or [], specification_document_count=ov.get('specification_document_count', t.specification_document_count),
         seen_in_latest_collection=bool(current), first_seen_at=iso(t.first_seen_at), last_seen_at=iso(t.last_seen_at),
         opening_date_basis='published_or_manual' if opening else 'first_seen_fallback',
@@ -176,7 +278,7 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
         submitted_by=op.submitted_by if op else None, version=op.version if op else 0,
         updated_by=op.updated_by if op else None, workflow_updated_at=iso(op.updated_at) if op else None,
         previous_workflow=op.previous_workflow if op else None,
-        manual_fields=sorted(ov), missing_fields=[k for k in REVIEW_FIELDS if values.get(k) is None])
+        manual_fields=sorted(ov))
     # Dates and distance were added above; never treat zero as missing.
     values['missing_fields'] = [k for k in REVIEW_FIELDS if values.get(k) is None or values.get(k) == '']
     values.update(authority_council=values['organisation'], province=values['state'],
@@ -189,7 +291,9 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
             'source': source_name(t, cfg), 'type_of_work': '; '.join(t.categories or []) or None,
             'opening_at': iso(t.published_at), 'closing_at': iso(t.closing_at) or iso(t.closing_date),
             'status': t.status, 'tender_url': t.tender_url,
-            'distance_from_cbd_km': effective(t, None, cfg, config, at=at)['distance_from_cbd_km'],
+            'suburb': t.suburb, 'postcode': t.postcode, 'location_source': t.location_source,
+            'location_precision': t.location_precision,
+            'distance_from_cbd_km': t.distance_from_cbd_km if t.distance_source == 'manual' else None,
             'latitude': t.latitude, 'longitude': t.longitude, 'specification_document_count': t.specification_document_count}
         values['source_location_verified'] = t.location_verified
         values['documents_endpoint'] = f'/api/tenders/{t.id}/documents'
@@ -201,11 +305,12 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
     return values
 
 
-def details(db, cfg, id):
+def details(db, cfg, id, *, with_routes=True):
     with db.transaction() as s:
         t, op = get_pair(s, id)
         src = s.get(SourceState, t.source_id)
-        result = effective(t, op, cfg, settings(s).value, detail=True,
+        config = settings(s).value
+        result = effective(t, op, cfg, config, detail=True,
                            current=bool(src and t.last_seen_run_id == src.last_success_run_id))
         supplement = s.get(TenderSupplement, t.id)
         result['supplement'] = supplement.data if supplement else None
@@ -217,7 +322,9 @@ def details(db, cfg, id):
         declared = result['specification_document_count']
         result['specification_documents_missing'] = max(0, declared-len(docs)) if declared is not None else None
         result['detail_status'] = 'manual' if t.source_id == 'manual' else 'supplemented' if supplement else 'feed_only'
-        return result
+    if with_routes:
+        add_driving_routes([result], cfg, config, db=db)
+    return result
 
 
 def option_row(s, lock=False):
@@ -290,6 +397,8 @@ def update_settings(db, actor, changes):
             refs = dict(values['cbd'])
             for state, ref in data.items():
                 state = text_value(state, 'state', 80)
+                if _state_code(state) in CBD:
+                    state = _state_code(state)
                 if ref is None:
                     refs.pop(state, None); continue
                 if not isinstance(ref, dict) or set(ref) != {'name', 'latitude', 'longitude'}:
@@ -336,19 +445,27 @@ def apply_edit(s, t, op, actor, fields, reset, config):
     for key in reset:
         values.pop(key, None)
     # Coordinates, assignee and CBD distances must not accidentally survive a changed reference.
-    for group, trigger in [(('latitude', 'longitude'), {'location','state','country'}),
+    for group, trigger in [(('latitude', 'longitude'), _SITE_FIELDS - {'latitude', 'longitude'}),
                            (('cbd_latitude','cbd_longitude'), {'cbd_name'}),
                            (('assigned_user_id',), {'assigned_person'})]:
         if trigger.intersection(set(fields) | set(reset)):
             for key in group:
                 if key not in fields:
                     values.pop(key, None)
-    if {'latitude','longitude','location','state','country','cbd_name','cbd_latitude','cbd_longitude'}.intersection(set(fields)|set(reset)) and 'distance_from_cbd_km' not in fields:
+    if (set(fields) | set(reset)) & {'location', 'country', 'state'}:
+        for key in ('suburb', 'postcode'):
+            if key not in fields:
+                values.pop(key, None)
+    if (_SITE_FIELDS | _ORIGIN_FIELDS).intersection(set(fields) | set(reset)) and 'distance_from_cbd_km' not in fields:
         values.pop('distance_from_cbd_km', None)
     zone = ZoneInfo(config['timezone'])
     for key, value in fields.items():
         if key in TEXT_LIMITS:
             values[key] = text_value(value, key, TEXT_LIMITS[key])
+            if key == 'postcode' and not (len(values[key]) == 4 and values[key].isascii() and values[key].isdigit()):
+                raise ValueError('Australian postcode must contain four digits')
+            if key == 'state' and _state_code(values[key]) in CBD:
+                values[key] = _state_code(values[key])
         elif key in ('opening_at', 'closing_at', 'submitted_at'):
             values[key] = date_value(value, key, zone)[0]
         elif key in ('latitude', 'cbd_latitude'):
@@ -444,7 +561,7 @@ def transition(db, cfg, id, actor, version, workflow):
                 # Immutable snapshot of business data at the submission event.
                 # Subsequent manual corrections are visible on the effective record.
                 snapshot = {key: submitted.get(key) for key in ('title','reference_no','organisation',
-                    'opening_at','closing_at','source','type_of_work','state','location','cbd_name',
+                    'opening_at','closing_at','source','type_of_work','state','location','suburb','postcode','location_source','cbd_name',
                     'distance_from_cbd_km','fit_with','goes_with','assigned_person','assigned_user_id','tender_url',
                     'submitted_at','submitted_by','outcome','specification_document_count')}
                 snapshot['recorded_at'] = iso(op.submitted_at)
@@ -534,18 +651,23 @@ def dashboard(db, cfg, args, *, at=None):
         def matches(item):
             for key,val in text_filters.items():
                 if key=='q':
-                    hay=' '.join(str(item.get(k) or '') for k in ('title','description','reference_no','organisation','location','type_of_work','goes_with','fit_with','assigned_person')).casefold()
+                    hay=' '.join(str(item.get(k) or '') for k in ('title','description','reference_no','organisation','location','suburb','postcode','type_of_work','goes_with','fit_with','assigned_person')).casefold()
                     if val not in hay: return False
                 elif key=='type_of_work':
                     if val not in str(item.get(key) or '').casefold(): return False
                 elif val != str(item.get(key) or '').casefold(): return False
-            distance=item['distance_from_cbd_km']
-            return max_distance is None or (include_unknown if distance is None else distance<=max_distance)
-        results=[]; scanned=0; position=cursor; more=False
+            return True
+        candidates = []
+        scanned = 0
+        position = cursor
+        more = False
         sort_key=func.coalesce(expiry,datetime(9999,12,31,23,59,59))
         if sort=='closing': stmt=stmt.add_columns(sort_key.label('sort_key'))
         cap=max(500,limit+1)
-        while scanned < cap and len(results)<limit:
+        # With a radius, gather bounded local candidates before any network I/O.
+        # Keep a cursor for each so a sparse page never loses unexamined matches.
+        target = limit if max_distance is None else cap
+        while scanned < cap and len(candidates) < target:
             batch_size=min(100,cap-scanned)
             query=stmt
             if sort=='closing':
@@ -569,15 +691,25 @@ def dashboard(db, cfg, args, *, at=None):
                     item['description']=full
                 if matches(item):
                     item['description']=(item['description'] or '')[:400]
-                    results.append(item)
-                if len(results)==limit:
+                    candidates.append((item, position, scanned))
+                if len(candidates) == target:
                     more = more or t.id != rows[-1][0].id
                     break
             if not more: break
-        next_cursor=None
-        if more and position:
-            if sort=='closing':
-                next_cursor=base64.urlsafe_b64encode(json.dumps([position[0].isoformat(),position[1]],separators=(',',':')).encode()).decode().rstrip('=')
-            else: next_cursor=str(position)
-        return {'count':len(results),'results':results,'has_more':more,'next_cursor':next_cursor,
-                'tab':tab,'period':period,'sort':sort,'timezone':config['timezone'],'scanned':scanned}
+
+    if max_distance is None:
+        results = add_driving_routes([row[0] for row in candidates], cfg, config, db=db)
+    else:
+        results, consumed = _distance_page(db, candidates, cfg, config, limit, max_distance, include_unknown)
+        if consumed < len(candidates):
+            _, position, scanned = candidates[consumed - 1]
+            more = True
+    next_cursor = None
+    if more and position:
+        if sort == 'closing':
+            encoded = json.dumps([position[0].isoformat(), position[1]], separators=(',', ':'))
+            next_cursor = base64.urlsafe_b64encode(encoded.encode()).decode().rstrip('=')
+        else:
+            next_cursor = str(position)
+    return {'count': len(results), 'results': results, 'has_more': more, 'next_cursor': next_cursor,
+            'tab': tab, 'period': period, 'sort': sort, 'timezone': config['timezone'], 'scanned': scanned}

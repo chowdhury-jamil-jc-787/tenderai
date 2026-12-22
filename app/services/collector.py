@@ -1,12 +1,13 @@
 """Normalize, apply the collection policy, enrich and atomically ingest tenders."""
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import replace
 from datetime import timedelta
 from math import isfinite
 import logging
 import time
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from app.adapters.registry import adapter_for
 from app.errors import BusyError, FetchError, LeaseLost, NotFound, safe_error
 from app.models import (
@@ -17,7 +18,10 @@ from app.normalization import prepare, iso, digest
 from app.services.filters import business_rejection_reason, location_rejection_reason, electrical_match
 from app.services import geo_cache, lifecycle
 from types import SimpleNamespace
-from app.services.location import LocationResolver
+from app.services.location import LocationResolver, verified_site_fields
+from app.services.gemini_location import GeminiLocationService
+from app.services.ors_routes import ORSRoutesService
+from app.models_v2 import Opportunity
 from app.services.ingest import persist
 
 log=logging.getLogger(__name__)
@@ -90,6 +94,7 @@ SAMPLE_FIELDS = (
     'tender_url', 'categories', 'status', 'closing_precision', 'latitude',
     'longitude', 'distance_km', 'distance_min_km', 'distance_max_km',
     'location_verified', 'location_precision', 'match_status', 'match_reason',
+    'suburb', 'postcode', 'location_source', 'cbd_name',
 )
 DATE_FIELDS = {'published_at', 'closing_at', 'closing_date'}
 
@@ -166,7 +171,9 @@ def _with_location(record, match, reason):
         latitude=None, longitude=None, distance_km=None,
         distance_min_km=None, distance_max_km=None,
         location_verified=False, location_precision=None,
-        location_details=None,
+        location_details=None, suburb=None, postcode=None,
+        location_source=None, location_input_hash=None,
+        cbd_name=None, route_input_hash=None,
         match_status=classification, match_reason=reason,
     )
     if match is not None:
@@ -192,13 +199,17 @@ def _with_location(record, match, reason):
                     and isfinite(value) and -limit <= value <= limit)
         if not (coordinate(lat, 90) and coordinate(lon, 180)):
             lat = lon = None
-        if verified and lat is not None:
-            from app.services.opportunities import CBD
-            from app.services.location import haversine_km
-            ref = CBD.get(data.get('state'))
-            if ref:
-                match = dict(match, cbd_name=ref['name'], distance_from_cbd_km=round(
-                    haversine_km(ref['latitude'], ref['longitude'], lat, lon), 2))
+        # A legacy cache entry may contain a straight-line CBD estimate.
+        # Never expose that value as a driving route. Office bounds stay intact.
+        match = dict(match)
+        for field in ('distance_from_cbd_km', 'driving_duration_minutes',
+                      'distance_source', 'route_calculated_at', 'route_input_hash',
+                      'distance_type', 'cbd_name'):
+            match.pop(field, None)
+        site = verified_site_fields(match) if verified else None
+        if site:
+            for field in ('suburb', 'postcode', 'location_source', 'location_input_hash'):
+                data[field] = site[field]
         data.update(
             latitude=lat, longitude=lon,
             distance_km=bounds[1] if valid_bounds else None,
@@ -233,6 +244,93 @@ def summarize(result, records, duplicates, filtered):
             'warnings': warnings}
 
 
+_SITE_EDITS = frozenset({'location', 'state', 'country', 'latitude', 'longitude',
+                         'suburb', 'postcode'})
+
+
+def _saved_sites(db, cfg, source, keys):
+    """Read existing evidence in batches. Close the transaction before HTTP.
+
+    Use shared opportunity identities for NT when mirroring is enabled.
+    No operator-supplied fields, notes or coordinates are sent to Gemini.
+    """
+    saved, protected = {}, set()
+    if db is None or not keys:
+        return saved, protected
+    shared = source.id != 'nt_tenders' or cfg.nt_workflow
+    model = Tender if shared else NTTender
+    ids = list(keys)
+    size = min(400, cfg.batch_size)
+    with db.transaction() as session:
+        for start in range(0, len(ids), size):
+            stmt = select(model.identity_key, model.location_details, model.location_verified,
+                          model.suburb, model.postcode, model.location_source, model.location_input_hash)
+            if shared:
+                stmt = stmt.add_columns(Opportunity.overrides).outerjoin(
+                    Opportunity, Opportunity.tender_id == model.id)
+            stmt = stmt.where(model.source_id == source.id, model.identity_key.in_(ids[start:start+size]))
+            for row in session.execute(stmt):
+                key = row.identity_key
+                details = row.location_details or {}
+                if not isinstance(details, dict):
+                    continue
+                if shared and _SITE_EDITS.intersection(row.overrides or {}):
+                    protected.add(key)
+                manual = details.get('manual') or row.location_source == 'manual'
+                if manual:
+                    protected.add(key)
+                if manual or (row.location_verified and details.get('input_key') == keys[key]):
+                    saved[key] = dict(details, suburb=row.suburb, postcode=row.postcode,
+                                      location_source='manual' if manual else row.location_source,
+                                      location_input_hash=row.location_input_hash)
+    return saved, protected
+
+
+def _cache_read(db, keys, warnings):
+    """An unavailable optional cache must not discard a complete provider feed."""
+    try:
+        return geo_cache.load(db, keys)
+    except SQLAlchemyError as exc:
+        log.warning('Location cache unavailable (%s)', type(exc).__name__)
+        message = 'Location cache unavailable. Continuing within the lookup budget.'
+        if message not in warnings:
+            warnings.append(message)
+        return {}
+
+
+def _route_origin(db):
+    """Use the same operator-configured CBD references as the opportunity API."""
+    from app.services.opportunities import CBD, settings
+    if db is None:
+        return CBD
+    with db.transaction() as session:
+        return settings(session).value.get('cbd', {})
+
+
+def _site_key(source, cfg, record):
+    # Invalidate old straight-line entries and distinguish different input and
+    # model versions. Never include API credentials in cache keys.
+    return digest(['worksite-v4', geo_cache.key_for(source, cfg, record),
+                   record.get('country'), record.get('organisation'),
+                   cfg.gemini_model if cfg.gemini_location_ready else None])
+
+
+def _add_route_inputs(data, routes):
+    """Prepare verified endpoints without paying for routes at collection time.
+
+    Only operator/source inputs belong in storage. The list API can request
+    road metrics for the visible page and apply private overrides there.
+    """
+    if routes is None or not data['location_verified'] or data.get('state') not in routes.cbd_refs:
+        return False
+    key = routes.route_key(data)
+    if not key:
+        return False
+    data['route_input_hash'] = key
+    data['cbd_name'] = routes.cbd_refs[data['state']]['name'].strip()
+    return True
+
+
 def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
     """Persist all valid records even when project-site enrichment is unavailable.
 
@@ -260,7 +358,8 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
     if source.id == 'nt_tenders' and any(
             r['state'] != 'NT' or r['categories'] != ['Electrical/Mechanical'] for r in records.values()):
         raise FetchError('NT record outside category 4; refusing partial save')
-    if source.id == 'nt_tenders' and not cfg.nt_workflow:
+    if (source.id == 'nt_tenders' and not cfg.nt_workflow
+            and not (cfg.gemini_location_ready or cfg.ors_ready)):
         retained = {}
         for key, record in records.items():
             record['electrical_relevant'] = True
@@ -285,44 +384,95 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
             candidates[key] = row
     # Prioritize candidates when the lookup budget is limited.
     ordered = sorted(records, key=lambda key: (not records[key]['electrical_relevant'], key not in candidates))
-    can_geo = bool(cfg.base_address or cfg.base_latitude is not None or cfg.electrical_ingest)
-    keys = {key: geo_cache.key_for(source, cfg, records[key]) for key in ordered} if can_geo else {}
-    cached = geo_cache.load(db, keys.values())
-    resolver = None
+    # Probes and saved-file previews must not incur Gemini or Routes charges.
+    enrich = db is not None and cfg.gemini_location_ready
+    can_geo = bool(cfg.base_address or cfg.base_latitude is not None or cfg.electrical_ingest
+                   or enrich or cfg.ors_ready)
+    geo_cfg = replace(cfg, radius_km=0, gemini_location_enabled=enrich)
+    keys = {k: _site_key(source, geo_cfg, records[k]) for k in ordered} if can_geo else {}
+    saved, protected = _saved_sites(db, cfg, source, keys)
+    cached = _cache_read(db, keys.values(), result.warnings)
+    cache_hits = reused = route_candidates = 0
     geo_failed = False
-    try:
+    with ExitStack() as stack:
+        resolver = gemini = routes = None
+        if cfg.ors_ready and db is not None:
+            try:
+                routes = stack.enter_context(ORSRoutesService(cfg, cbd_refs=_route_origin(db)))
+            except (SQLAlchemyError, ValueError, TypeError) as exc:
+                log.warning('CBD settings unavailable (%s)', type(exc).__name__)
+                result.warnings.append('CBD references unavailable. Route preparation deferred.')
+        if enrich and cfg.geo_checks_per_run and deadline - time.monotonic() > 5:
+            answers = {}
+            gemini = stack.enter_context(GeminiLocationService(geo_cfg, cache=answers))
+            # Only prepare AI cache lookups for records that can actually be
+            # examined in this run. No remote calls occur while reading the cache.
+            pending = [k for k in ordered if k not in protected and keys[k] not in cached]
+            answer_keys = {gemini.cache_key(records[k]) for k in pending[:cfg.geo_checks_per_run]}
+            answer_keys.discard(None)
+            if answer_keys:
+                answers.update(_cache_read(db, answer_keys, result.warnings))
+
         for key in ordered:
             record = records[key]
             business_reason = business_rejection_reason(record, cfg, now())
-            match = cached.get(keys.get(key))
-            if match is None and can_geo and not geo_failed and checks < cfg.geo_checks_per_run and deadline-time.monotonic() > 5:
+            input_key = keys.get(key)
+            previous = saved.get(key)
+            match = cached.get(input_key)
+            if key in protected:
+                # Manual site edits remain in Opportunity.overrides. Do not copy
+                # private changes into source records or the shared lookup cache.
+                match = previous or match or {'verified': False, 'reason': 'manual_location_pending'}
+            elif match is not None:
+                cache_hits += 1
+            elif (can_geo and not geo_failed and checks < cfg.geo_checks_per_run
+                  and deadline - time.monotonic() > 5):
                 try:
                     if resolver is None:
-                        resolver = LocationResolver(replace(cfg, radius_km=0, fetch_budget=max(1, int(deadline-time.monotonic()))))
-                        resolver.__enter__()
+                        remaining = max(1, int(deadline - time.monotonic()))
+                        options = dict(gemini=gemini, deadline=deadline) if gemini else {}
+                        resolver = stack.enter_context(LocationResolver(
+                            replace(geo_cfg, fetch_budget=remaining), **options))
                         if cfg.base_address or cfg.base_latitude is not None:
                             resolver.base_coordinates()
                     checks += 1
                     match = resolver.resolve(record)
                     if not isinstance(match, dict) or type(match.get('verified')) is not bool:
                         raise FetchError('Invalid location resolver response')
-                    cache_updates[keys[key]] = match
+                    # Retry transient failures and unprocessed items. Never let
+                    # exhausted Gemini quota turn into a cached negative decision.
+                    if match.get('retry_location'):
+                        match = None
+                    elif match.get('verified') or gemini is None:
+                        cache_updates[input_key] = match
+                    else:
+                        ai_key = gemini.cache_key(record)
+                        if (match.get('reason') in {'locality_ambiguous', 'multiple_or_conflicting_sites',
+                                                   'outside_australia', 'named_place_ambiguous'}
+                                or not ai_key or ai_key in answers or ai_key in gemini.cache_updates):
+                            cache_updates[input_key] = match
+                        else:
+                            match = None
                 except Exception as exc:
-                    # Store feed regardless of transient geocoder failures;
-                    # don't cache transport errors as permanent negatives.
-                    log.warning('Location enrichment paused: %s', safe_error(exc))
+                    log.warning('Location enrichment paused (%s)', type(exc).__name__)
                     geo_failed = True
                     match = None
+            if match is None and previous:
+                match = previous
+                reused += 1
             if match is None and can_geo:
                 match = {'verified': False, 'reason': 'location_enrichment_pending'}
-            if match is not None and key in keys:
-                match = dict(match, input_key=keys[key])
+            if match is not None and input_key and not match.get('manual'):
+                match = dict(match, input_key=input_key)
             if match and match.get('verified'):
                 verified += 1
             reason = business_reason or _geographic_reason(record, cfg, match or {})
             data = _with_location(record, match, reason)
+            if _add_route_inputs(data, routes):
+                route_candidates += 1
             if business_reason and business_reason not in DEFINITE_GEO_REJECTIONS:
                 data['match_status'] = MATCH_UNCLASSIFIED
+            if data['route_input_hash'] or data['match_status'] == MATCH_UNCLASSIFIED:
                 data['content_hash'] = digest({k:v for k,v in data.items() if k not in {'content_hash','raw_payload'}})
             retained[key] = data
             if reason:
@@ -330,15 +480,25 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
                 examples = samples.setdefault(reason, [])
                 if len(examples) < 3:
                     examples.append({'title': record['title'], 'reference_no': record['reference_no'], 'reason': reason})
-    finally:
-        if resolver is not None:
-            resolver.__exit__(None, None, None)
-    geo_cache.save(db, cache_updates)
+        if gemini:
+            cache_updates.update(gemini.cache_updates)
+    try:
+        geo_cache.save(db, cache_updates)
+    except SQLAlchemyError as exc:
+        log.warning('Location cache update skipped (%s)', type(exc).__name__)
+        result.warnings.append('Location cache update failed. Tender processing continued.')
     confirmed = {k:r for k,r in retained.items() if r['match_status'] == MATCH_CONFIRMED}
     counts = Counter(r['match_status'] for r in retained.values())
     summary = summarize(result, records, duplicates, confirmed)
     summary.update(business_candidates=len(candidates), location_checks=checks,
-        location_verified=verified, location_cache_hits=len(cached),
+        location_verified=verified, location_cache_hits=cache_hits,
+        location_reused=reused, manual_sites_protected=len(protected),
+        gemini_calls=gemini.calls if gemini else 0,
+        gemini_cache_hits=gemini.cache_hits if gemini else 0,
+        gemini_failures=gemini.failures if gemini else 0,
+        gemini_verified=sum(r.get('location_source') == 'gemini' and r['location_verified']
+                            for r in retained.values()),
+        driving_route_candidates=route_candidates,
         rejection_reasons=dict(rejections), rejection_samples=samples,
         selected_location_verified=sum(x['location_verified'] for x in confirmed.values()),
         radius_km=radius or None, retained_candidates=len(retained), discarded=0,
@@ -349,6 +509,8 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
         summary.update(unique=unique_received, discarded=rejected, skipped_non_electrical=rejected,
                        selected=len(retained), filtered_out=rejected,
                        storage_table=(NTTender if source.id == 'nt_tenders' else Tender).__tablename__)
+    if gemini and gemini.failures:
+        summary['warnings'].append('Gemini lookup failed for one or more notices. Unresolved sites can be retried.')
     if geo_failed:
         summary['warnings'].append('Location service unavailable; feed saved and unresolved locations will be retried.')
     return retained, summary

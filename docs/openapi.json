@@ -3,7 +3,7 @@
   "info": {
     "title": "TEC Tender API V2",
     "version": "2.0.0",
-    "description": "Collect permitted structured feed records into MySQL. Filter dynamically; GET endpoints never call upstream. For human users, POST /api/auth/login then Authorize using UserToken and the returned access_token (without Bearer). Legacy integration keys are optional. Public feeds may omit project sites and documents; no authenticated scraping. Classification is a collection-time snapshot; dynamic query filters are independent. Opportunity Alert adds shared review, editable values, CBD distances, assignments, history and PNG sharing."
+    "description": "Collect tender feeds and review opportunities. Sign in at /api/auth/login and authorize with UserToken using the access token without the Bearer prefix. Legacy integration keys are optional. Both methods on /api/tenders/all return worksite details and can request driving routes from OpenRouteService. Collection and office-radius filters are separate."
   },
   "servers": [
     {
@@ -3757,8 +3757,8 @@
     },
     "/api/auth/login": {
       "post": {
-        "summary": "Sign in",
-        "description": "",
+        "summary": "Sign in with username or email",
+        "description": "Provide exactly one login identity and the existing password. Both login methods share account rate limits.",
         "tags": [
           "Authentication"
         ],
@@ -3872,6 +3872,22 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/LoginRequest"
+              },
+              "examples": {
+                "username_login": {
+                  "summary": "Username and password",
+                  "value": {
+                    "username": "jamil",
+                    "password": "example-password"
+                  }
+                },
+                "email_login": {
+                  "summary": "Email and password",
+                  "value": {
+                    "email": "user@example.com",
+                    "password": "example-password"
+                  }
+                }
               }
             }
           }
@@ -4642,7 +4658,7 @@
             "name": "q",
             "in": "query",
             "required": false,
-            "description": "",
+            "description": "Search name, username or email.",
             "schema": {
               "type": "string",
               "maxLength": 200
@@ -4759,7 +4775,7 @@
       },
       "post": {
         "summary": "Create internal user",
-        "description": " Required permission: users.manage.",
+        "description": "Register an email and password, with a unique username for username login. Required permission: users.manage.",
         "tags": [
           "Users"
         ],
@@ -4811,7 +4827,7 @@
             }
           },
           "409": {
-            "description": "Source busy",
+            "description": "Email or username conflict",
             "content": {
               "application/json": {
                 "schema": {
@@ -5012,8 +5028,8 @@
         }
       },
       "patch": {
-        "summary": "Update user role, name or activation",
-        "description": " Required permission: users.manage.",
+        "summary": "Update username, name, role or activation",
+        "description": "A new username changes the login identity. Existing account ID and password stay the same. Required permission: users.manage.",
         "tags": [
           "Users"
         ],
@@ -5087,7 +5103,7 @@
             }
           },
           "409": {
-            "description": "Source busy",
+            "description": "Username or user modification conflict",
             "content": {
               "application/json": {
                 "schema": {
@@ -7987,7 +8003,7 @@
             "name": "max_distance_km",
             "in": "query",
             "required": false,
-            "description": "Optional CBD radius, not office distance.",
+            "description": "Maximum CBD driving or manual distance in kilometres.",
             "schema": {
               "type": "number",
               "minimum": 0,
@@ -8921,7 +8937,7 @@
     "/api/opportunities/{id}/share.png": {
       "get": {
         "summary": "Download WhatsApp-ready PNG",
-        "description": "Returns image/png, not a JSON envelope. All dashboard fields and bounded summary excerpts; no upstream calls. Required permission: tenders.read. UserToken only.",
+        "description": "Returns image/png, not a JSON envelope. All dashboard fields and bounded summary excerpts. Driving lookups may run. Required permission: tenders.read. UserToken only.",
         "tags": [
           "Opportunities"
         ],
@@ -9556,8 +9572,8 @@
     },
     "/api/tenders/all": {
       "get": {
-        "summary": "List all stored tenders from every website",
-        "description": "Reads NT and shared tenders using the configured electrical policy. Includes all statuses. Counts by source are supplied on the first page. Each id remains the original table ID; combined_id is globally unique across the two tables.",
+        "summary": "List tenders with CBD driving distances",
+        "description": "Uses numeric cursors. The route starts at cbd_name (cbd_latitude, cbd_longitude) and ends at the verified worksite (latitude, longitude). Check location_precision for locality-level results. Use distance_from_cbd_km for driving kilometres and driving_duration_minutes for travel time. Manual distances take priority. Missing routes return null with a route_status. distance_km and office_distance_km measure straight-line distance from the office. OpenRouteService may be called for distinct journeys on the selected page. A page may be shorter than limit when the route call budget is reached. Follow has_more and next_cursor with the same filters. Totals appear on the first page. Set summary_only=true to get counts without route calls. User tokens include team edits. Integration keys see source records only.",
         "tags": [
           "Tenders"
         ],
@@ -9566,7 +9582,7 @@
             "name": "limit",
             "in": "query",
             "required": false,
-            "description": "",
+            "description": "Defaults to 100 or the configured page size, whichever is smaller.",
             "schema": {
               "type": "integer",
               "minimum": 1,
@@ -9577,11 +9593,29 @@
             "name": "cursor",
             "in": "query",
             "required": false,
-            "description": "Use the next_cursor from this endpoint.",
+            "description": "Numeric GET next_cursor. Keep all filters unchanged.",
             "schema": {
               "type": "integer",
               "format": "int64",
-              "minimum": 1
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          {
+            "name": "tab",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "opening",
+                "favorite",
+                "favourite",
+                "closing_soon",
+                "all"
+              ],
+              "default": "all"
             }
           },
           {
@@ -9591,78 +9625,35 @@
             "description": "",
             "schema": {
               "type": "string",
-              "example": "vendorpanel"
+              "maxLength": 60,
+              "default": "all"
             }
           },
           {
             "name": "q",
             "in": "query",
             "required": false,
-            "description": "",
+            "description": "Search tender text, location, state, suburb or postcode.",
             "schema": {
               "type": "string",
               "maxLength": 200
             }
           },
           {
-            "name": "state",
+            "name": "summary_only",
             "in": "query",
             "required": false,
-            "description": "",
+            "description": "Return counts only. No OpenRouteService calls.",
             "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "fit_with",
-            "in": "query",
-            "required": false,
-            "description": "",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "goes_with",
-            "in": "query",
-            "required": false,
-            "description": "",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "assigned_person",
-            "in": "query",
-            "required": false,
-            "description": "",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "type_of_work",
-            "in": "query",
-            "required": false,
-            "description": "",
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "name": "tab",
-            "in": "query",
-            "required": false,
-            "description": "",
-            "schema": {
-              "type": "string"
+              "type": "boolean",
+              "default": false
             }
           },
           {
             "name": "published_date",
             "in": "query",
             "required": false,
-            "description": "",
+            "description": "Use today or YYYY-MM-DD without published_from or published_to.",
             "schema": {
               "type": "string"
             }
@@ -9671,7 +9662,7 @@
             "name": "published_from",
             "in": "query",
             "required": false,
-            "description": "",
+            "description": "Start date or ISO timestamp with time zone.",
             "schema": {
               "type": "string"
             }
@@ -9680,18 +9671,9 @@
             "name": "published_to",
             "in": "query",
             "required": false,
-            "description": "",
+            "description": "Last calendar date or exclusive ISO timestamp with time zone.",
             "schema": {
               "type": "string"
-            }
-          },
-          {
-            "name": "summary_only",
-            "in": "query",
-            "required": false,
-            "description": "",
-            "schema": {
-              "type": "boolean"
             }
           },
           {
@@ -9702,11 +9684,65 @@
             "schema": {
               "type": "integer",
               "minimum": 1,
-              "maximum": 365
+              "maximum": 365,
+              "default": 3
+            }
+          },
+          {
+            "name": "state",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "fit_with",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "goes_with",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "assigned_person",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          {
+            "name": "type_of_work",
+            "in": "query",
+            "required": false,
+            "description": "",
+            "schema": {
+              "type": "string",
+              "maxLength": 512
             }
           }
         ],
         "security": [
+          {
+            "UserToken": []
+          },
           {
             "ReadKey": []
           },
@@ -9720,7 +9756,489 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CombinedTenderPage"
+                  "$ref": "#/components/schemas/CombinedTenderResponse"
+                },
+                "examples": {
+                  "available": {
+                    "summary": "Illustrative CBD driving route",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": "gemini",
+                          "location_verified": true,
+                          "location_precision": "gazetteer_locality",
+                          "latitude": -12.45,
+                          "longitude": 130.85,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": 12.345,
+                          "driving_duration_minutes": 15.5,
+                          "distance_source": "openrouteservice",
+                          "distance_type": "driving",
+                          "cbd_distance_origin": "openrouteservice",
+                          "route_status": "available",
+                          "route_calculated_at": "2026-12-22T06:30:00Z",
+                          "route_attribution": "© openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors",
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "confirmed",
+                          "match_reason": null,
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [],
+                          "missing_fields": [
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "manual": {
+                    "summary": "Manual distance of zero kilometres",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": "gemini",
+                          "location_verified": true,
+                          "location_precision": "gazetteer_locality",
+                          "latitude": -12.45,
+                          "longitude": 130.85,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": 0,
+                          "driving_duration_minutes": null,
+                          "distance_source": "manual",
+                          "distance_type": null,
+                          "cbd_distance_origin": "manual",
+                          "route_status": "manual",
+                          "route_calculated_at": null,
+                          "route_attribution": null,
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "confirmed",
+                          "match_reason": null,
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [
+                            "distance_from_cbd_km"
+                          ],
+                          "missing_fields": [
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "unverified_site": {
+                    "summary": "Worksite awaiting verification",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": null,
+                          "location_verified": false,
+                          "location_precision": null,
+                          "latitude": null,
+                          "longitude": null,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": null,
+                          "driving_duration_minutes": null,
+                          "distance_source": null,
+                          "distance_type": null,
+                          "cbd_distance_origin": "unknown",
+                          "route_status": "unverified_site",
+                          "route_calculated_at": null,
+                          "route_attribution": null,
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "needs_review",
+                          "match_reason": "location_unverified",
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [],
+                          "missing_fields": [
+                            "distance_from_cbd_km",
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "limited": {
+                    "summary": "Routing paused at a request limit",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": "gemini",
+                          "location_verified": true,
+                          "location_precision": "gazetteer_locality",
+                          "latitude": -12.45,
+                          "longitude": 130.85,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": null,
+                          "driving_duration_minutes": null,
+                          "distance_source": null,
+                          "distance_type": null,
+                          "cbd_distance_origin": "unknown",
+                          "route_status": "limited",
+                          "route_calculated_at": null,
+                          "route_attribution": null,
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "confirmed",
+                          "match_reason": null,
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [],
+                          "missing_fields": [
+                            "distance_from_cbd_km",
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "unavailable": {
+                    "summary": "No driving result returned",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": "gemini",
+                          "location_verified": true,
+                          "location_precision": "gazetteer_locality",
+                          "latitude": -12.45,
+                          "longitude": 130.85,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": null,
+                          "driving_duration_minutes": null,
+                          "distance_source": null,
+                          "distance_type": null,
+                          "cbd_distance_origin": "unknown",
+                          "route_status": "unavailable",
+                          "route_calculated_at": null,
+                          "route_attribution": null,
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "confirmed",
+                          "match_reason": null,
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [],
+                          "missing_fields": [
+                            "distance_from_cbd_km",
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "summary": {
+                    "summary": "Summary only, no route calls",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "tab_counts": {
+                        "opening": 1,
+                        "favorite": 0,
+                        "closing_soon": 0
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -9808,13 +10326,16 @@
         }
       },
       "post": {
-        "summary": "List mobile tenders with server-side pagination",
-        "description": "Read-only POST. Returns up to 50 tenders or tab counts when summary_only is true. Keep filters unchanged when requesting the next cursor.",
+        "summary": "List mobile tenders with CBD driving distances",
+        "description": "Uses string cursors. The route starts at cbd_name (cbd_latitude, cbd_longitude) and ends at the verified worksite (latitude, longitude). Check location_precision for locality-level results. Use distance_from_cbd_km for driving kilometres and driving_duration_minutes for travel time. Manual distances take priority. Missing routes return null with a route_status. distance_km and office_distance_km measure straight-line distance from the office. OpenRouteService may be called for distinct journeys on the selected page. A page may be shorter than limit when the route call budget is reached. Follow has_more and next_cursor with the same filters. Totals appear on the first page. Set summary_only=true to get counts without route calls. User tokens include team edits. Integration keys see source records only.",
         "tags": [
           "Tenders"
         ],
         "parameters": [],
         "security": [
+          {
+            "UserToken": []
+          },
           {
             "ReadKey": []
           },
@@ -9829,6 +10350,488 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MobileTenderResponse"
+                },
+                "examples": {
+                  "available": {
+                    "summary": "Illustrative CBD driving route",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": "gemini",
+                          "location_verified": true,
+                          "location_precision": "gazetteer_locality",
+                          "latitude": -12.45,
+                          "longitude": 130.85,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": 12.345,
+                          "driving_duration_minutes": 15.5,
+                          "distance_source": "openrouteservice",
+                          "distance_type": "driving",
+                          "cbd_distance_origin": "openrouteservice",
+                          "route_status": "available",
+                          "route_calculated_at": "2026-12-22T06:30:00Z",
+                          "route_attribution": "© openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors",
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "confirmed",
+                          "match_reason": null,
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [],
+                          "missing_fields": [
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "manual": {
+                    "summary": "Manual distance of zero kilometres",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": "gemini",
+                          "location_verified": true,
+                          "location_precision": "gazetteer_locality",
+                          "latitude": -12.45,
+                          "longitude": 130.85,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": 0,
+                          "driving_duration_minutes": null,
+                          "distance_source": "manual",
+                          "distance_type": null,
+                          "cbd_distance_origin": "manual",
+                          "route_status": "manual",
+                          "route_calculated_at": null,
+                          "route_attribution": null,
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "confirmed",
+                          "match_reason": null,
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [
+                            "distance_from_cbd_km"
+                          ],
+                          "missing_fields": [
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "unverified_site": {
+                    "summary": "Worksite awaiting verification",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": null,
+                          "location_verified": false,
+                          "location_precision": null,
+                          "latitude": null,
+                          "longitude": null,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": null,
+                          "driving_duration_minutes": null,
+                          "distance_source": null,
+                          "distance_type": null,
+                          "cbd_distance_origin": "unknown",
+                          "route_status": "unverified_site",
+                          "route_calculated_at": null,
+                          "route_attribution": null,
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "needs_review",
+                          "match_reason": "location_unverified",
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [],
+                          "missing_fields": [
+                            "distance_from_cbd_km",
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "limited": {
+                    "summary": "Routing paused at a request limit",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": "gemini",
+                          "location_verified": true,
+                          "location_precision": "gazetteer_locality",
+                          "latitude": -12.45,
+                          "longitude": 130.85,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": null,
+                          "driving_duration_minutes": null,
+                          "distance_source": null,
+                          "distance_type": null,
+                          "cbd_distance_origin": "unknown",
+                          "route_status": "limited",
+                          "route_calculated_at": null,
+                          "route_attribution": null,
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "confirmed",
+                          "match_reason": null,
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [],
+                          "missing_fields": [
+                            "distance_from_cbd_km",
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "unavailable": {
+                    "summary": "No driving result returned",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "count": 1,
+                      "total": 1,
+                      "has_more": false,
+                      "next_cursor": null,
+                      "results": [
+                        {
+                          "id": 42,
+                          "combined_id": 85,
+                          "storage": "shared",
+                          "opportunity_id": 42,
+                          "source_id": "vendorpanel",
+                          "source": "VendorPanel",
+                          "source_name": "VendorPanel",
+                          "external_id": "DEMO-42",
+                          "reference_no": "DEMO-42",
+                          "title": "Electrical upgrade",
+                          "description": "Example worksite for a lighting upgrade.",
+                          "organisation": "Example Council",
+                          "country": "Australia",
+                          "state": "NT",
+                          "province": "NT",
+                          "location": "Darwin NT 0800",
+                          "suburb": "Darwin",
+                          "postcode": "0800",
+                          "location_source": "gemini",
+                          "location_verified": true,
+                          "location_precision": "gazetteer_locality",
+                          "latitude": -12.45,
+                          "longitude": 130.85,
+                          "cbd_name": "Darwin CBD",
+                          "cbd_latitude": -12.4634,
+                          "cbd_longitude": 130.8456,
+                          "distance_from_cbd_km": null,
+                          "driving_duration_minutes": null,
+                          "distance_source": null,
+                          "distance_type": null,
+                          "cbd_distance_origin": "unknown",
+                          "route_status": "unavailable",
+                          "route_calculated_at": null,
+                          "route_attribution": null,
+                          "distance_km": null,
+                          "distance_min_km": null,
+                          "distance_max_km": null,
+                          "office_distance_km": null,
+                          "status": "open",
+                          "source_status": "open",
+                          "workflow": "opening",
+                          "categories": [
+                            "Electrical"
+                          ],
+                          "published_at": "2026-12-20T00:00:00Z",
+                          "closing_at": "2027-01-12T03:00:00Z",
+                          "closing_date": null,
+                          "closing_precision": "datetime",
+                          "expires_at": "2027-01-12T03:00:00Z",
+                          "first_seen_at": "2026-12-20T08:00:00Z",
+                          "last_seen_at": "2026-12-22T06:00:00Z",
+                          "updated_at": "2026-12-20T08:00:00Z",
+                          "seen_in_latest_collection": true,
+                          "match_status": "confirmed",
+                          "match_reason": null,
+                          "electrical_relevant": true,
+                          "specification_document_count": null,
+                          "tender_url": null,
+                          "manual_fields": [],
+                          "missing_fields": [
+                            "distance_from_cbd_km",
+                            "fit_with"
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  "summary": {
+                    "summary": "Summary only, no route calls",
+                    "value": {
+                      "status_code": 200,
+                      "message": "OK",
+                      "source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "open_source_counts": {
+                        "vendorpanel": 1
+                      },
+                      "sources": [
+                        {
+                          "source_id": "vendorpanel",
+                          "name": "VendorPanel",
+                          "count": 1
+                        }
+                      ],
+                      "tab_counts": {
+                        "opening": 1,
+                        "favorite": 0,
+                        "closing_soon": 0
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -9922,7 +10925,7 @@
                 "$ref": "#/components/schemas/MobileTenderPageRequest"
               },
               "example": {
-                "limit": 50,
+                "limit": 20,
                 "tab": "opening",
                 "source_id": "all"
               }
@@ -10212,7 +11215,7 @@
             "format": "double",
             "nullable": true,
             "minimum": 0,
-            "description": "Straight-line estimate in km; for multiple sites, the maximum site estimate."
+            "description": "Straight-line distance from the configured office in kilometres. For multiple sites this is the maximum estimate."
           },
           "distance_min_km": {
             "type": "number",
@@ -10434,7 +11437,7 @@
             "format": "double",
             "nullable": true,
             "minimum": 0,
-            "description": "Straight-line estimate in km; for multiple sites, the maximum site estimate."
+            "description": "Straight-line distance from the configured office in kilometres. For multiple sites this is the maximum estimate."
           },
           "distance_min_km": {
             "type": "number",
@@ -10722,7 +11725,7 @@
             "format": "double",
             "nullable": true,
             "minimum": 0,
-            "description": "Straight-line estimate in km; for multiple sites, the maximum site estimate."
+            "description": "Straight-line distance from the configured office in kilometres. For multiple sites this is the maximum estimate."
           },
           "distance_min_km": {
             "type": "number",
@@ -10763,6 +11766,22 @@
             "maxLength": 128,
             "description": "Machine-readable reason for review or rejection; null for a confirmed match.",
             "example": "project_location_not_found"
+          },
+          "suburb": {
+            "type": "string",
+            "nullable": true
+          },
+          "postcode": {
+            "type": "string",
+            "nullable": true
+          },
+          "location_source": {
+            "type": "string",
+            "nullable": true
+          },
+          "cbd_name": {
+            "type": "string",
+            "nullable": true
           }
         }
       },
@@ -10858,6 +11877,35 @@
           "unchanged": {
             "type": "integer",
             "minimum": 0
+          },
+          "location_reused": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "manual_sites_protected": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gemini_calls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gemini_cache_hits": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gemini_failures": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "gemini_verified": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "driving_route_candidates": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Verified sites with a configured CBD. Driving routes are requested when displaying results."
           },
           "selected": {
             "type": "integer",
@@ -11052,6 +12100,35 @@
                 "type": "integer",
                 "minimum": 0
               },
+              "location_reused": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "manual_sites_protected": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gemini_calls": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gemini_cache_hits": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gemini_failures": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gemini_verified": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "driving_route_candidates": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Verified sites with a configured CBD. Driving routes are requested when displaying results."
+              },
               "selected": {
                 "type": "integer",
                 "minimum": 0,
@@ -11234,6 +12311,35 @@
                 "type": "integer",
                 "minimum": 0
               },
+              "location_reused": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "manual_sites_protected": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gemini_calls": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gemini_cache_hits": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gemini_failures": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "gemini_verified": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "driving_route_candidates": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Verified sites with a configured CBD. Driving routes are requested when displaying results."
+              },
               "selected": {
                 "type": "integer",
                 "minimum": 0,
@@ -11376,6 +12482,8 @@
               "nt_html",
               "wa_html",
               "vic_html",
+              "tas_html",
+              "qld_json",
               "deferred"
             ]
           },
@@ -11915,6 +13023,11 @@
             "format": "email",
             "maxLength": 254
           },
+          "username": {
+            "type": "string",
+            "nullable": true,
+            "description": "Stored username, or null for an email-only account."
+          },
           "name": {
             "type": "string"
           },
@@ -11963,6 +13076,7 @@
         "required": [
           "id",
           "email",
+          "username",
           "name",
           "role",
           "active",
@@ -12030,8 +13144,17 @@
         "properties": {
           "email": {
             "type": "string",
-            "format": "email",
-            "maxLength": 254
+            "maxLength": 254,
+            "example": "user@example.com",
+            "description": "Registered email. Older clients may also send a username in this field."
+          },
+          "username": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "example": "jamil",
+            "description": "Case-insensitive username. Letters, digits, dots, underscores and hyphens. Existing database length limits apply."
           },
           "password": {
             "type": "string",
@@ -12041,9 +13164,22 @@
           }
         },
         "required": [
-          "email",
           "password"
-        ]
+        ],
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "email"
+            ]
+          },
+          {
+            "required": [
+              "username"
+            ]
+          }
+        ],
+        "description": "Provide the password and exactly one of email or username."
       },
       "RefreshRequest": {
         "type": "object",
@@ -12167,6 +13303,15 @@
             "format": "email",
             "maxLength": 254
           },
+          "username": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "example": "jamil",
+            "description": "Optional for accounts where the database permits NULL. Use null for email-only login.",
+            "nullable": true
+          },
           "name": {
             "type": "string",
             "minLength": 1,
@@ -12193,7 +13338,8 @@
           "email",
           "name",
           "password"
-        ]
+        ],
+        "additionalProperties": false
       },
       "UpdateUser": {
         "type": "object",
@@ -12202,6 +13348,15 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 120
+          },
+          "username": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "pattern": "^[A-Za-z0-9_.-]+$",
+            "example": "jamil",
+            "description": "Optional for accounts where the database permits NULL. Use null for email-only login.",
+            "nullable": true
           },
           "role": {
             "type": "string",
@@ -12215,7 +13370,9 @@
           "active": {
             "type": "boolean"
           }
-        }
+        },
+        "additionalProperties": false,
+        "minProperties": 1
       },
       "ResetIssued": {
         "type": "object",
@@ -13037,6 +14194,16 @@
             "minLength": 1,
             "maxLength": 512
           },
+          "suburb": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "postcode": {
+            "type": "string",
+            "pattern": "^[0-9]{4}$",
+            "example": "0800"
+          },
           "source": {
             "type": "string",
             "minLength": 1,
@@ -13137,7 +14304,8 @@
             "type": "number",
             "format": "double",
             "minimum": 0,
-            "maximum": 20100
+            "maximum": 20100,
+            "description": "Manual distance override. Reset it to restore automatic routing."
           },
           "assigned_user_id": {
             "type": "integer",
@@ -13183,6 +14351,19 @@
             "type": "string",
             "nullable": true
           },
+          "suburb": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 128,
+            "example": "Darwin"
+          },
+          "postcode": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^[0-9]{4}$",
+            "example": "0800",
+            "description": "Australian postcode as text to preserve leading zeroes."
+          },
           "source": {
             "type": "string",
             "nullable": true
@@ -13209,7 +14390,9 @@
           },
           "cbd_name": {
             "type": "string",
-            "nullable": true
+            "nullable": true,
+            "example": "Darwin CBD",
+            "description": "Configured departure point for the worksite state or territory, or a manual reference."
           },
           "outcome": {
             "type": "string",
@@ -13257,23 +14440,26 @@
           "cbd_latitude": {
             "type": "number",
             "format": "double",
+            "nullable": true,
             "minimum": -90,
             "maximum": 90,
-            "nullable": true
+            "example": -12.4634
           },
           "cbd_longitude": {
             "type": "number",
             "format": "double",
+            "nullable": true,
             "minimum": -180,
             "maximum": 180,
-            "nullable": true
+            "example": 130.8456
           },
           "distance_from_cbd_km": {
             "type": "number",
             "format": "double",
+            "nullable": true,
             "minimum": 0,
-            "maximum": 20100,
-            "nullable": true
+            "example": 12.345,
+            "description": "Driving kilometres from the CBD to the worksite, or the manual distance. Zero is valid. Null means unavailable."
           },
           "assigned_user_id": {
             "type": "integer",
@@ -13343,15 +14529,18 @@
           "cbd_distance_origin": {
             "type": "string",
             "enum": [
+              "openrouteservice",
               "manual",
-              "unknown",
-              "calculated_straight_line"
-            ]
+              "unknown"
+            ],
+            "example": "openrouteservice"
           },
           "office_distance_km": {
             "type": "number",
             "format": "double",
-            "nullable": true
+            "nullable": true,
+            "minimum": 0,
+            "description": "Separate straight-line distance from the office, used for geographic filtering."
           },
           "suggested_fit": {
             "type": "string",
@@ -13442,6 +14631,59 @@
             "type": "object",
             "nullable": true,
             "additionalProperties": true
+          },
+          "location_source": {
+            "type": "string",
+            "nullable": true,
+            "example": "gemini",
+            "description": "How the site was identified. Gemini suggestions require independent verification. Other sources include government and manual."
+          },
+          "driving_duration_minutes": {
+            "type": "number",
+            "format": "double",
+            "nullable": true,
+            "minimum": 0,
+            "example": 15.5,
+            "description": "Estimated travel time for the returned route without live traffic."
+          },
+          "distance_type": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "driving",
+              null
+            ],
+            "example": "driving",
+            "description": "Driving for an OpenRouteService route. Null for manual and unavailable distances."
+          },
+          "distance_source": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "openrouteservice",
+              "manual",
+              null
+            ],
+            "example": "openrouteservice"
+          },
+          "route_calculated_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "UTC time the driving result was obtained."
+          },
+          "route_attribution": {
+            "type": "string",
+            "nullable": true,
+            "example": "© openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors",
+            "description": "Provider attribution for the returned driving result."
+          },
+          "location_verified": {
+            "type": "boolean"
+          },
+          "location_precision": {
+            "type": "string",
+            "nullable": true
           }
         },
         "required": [
@@ -13572,6 +14814,7 @@
                 "opening_at",
                 "organisation",
                 "outcome",
+                "postcode",
                 "reference_no",
                 "source",
                 "specification_document_count",
@@ -13579,6 +14822,7 @@
                 "status",
                 "submission_notes",
                 "submitted_at",
+                "suburb",
                 "tender_url",
                 "title",
                 "type_of_work"
@@ -13904,17 +15148,247 @@
           "result"
         ]
       },
+      "CombinedTenderBase": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "external_id": {
+            "type": "string",
+            "nullable": true
+          },
+          "reference_no": {
+            "type": "string",
+            "nullable": true
+          },
+          "title": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 400
+          },
+          "organisation": {
+            "type": "string",
+            "nullable": true
+          },
+          "country": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "nullable": true,
+            "example": "NT",
+            "description": "Australian worksite state or territory."
+          },
+          "location": {
+            "type": "string",
+            "nullable": true,
+            "example": "Darwin NT 0800",
+            "description": "Project site or locality."
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tender_url": {
+            "type": "string",
+            "nullable": true
+          },
+          "closing_precision": {
+            "type": "string",
+            "nullable": true
+          },
+          "published_at": {
+            "type": "string",
+            "nullable": true,
+            "description": "Effective opening date or ISO timestamp."
+          },
+          "closing_at": {
+            "type": "string",
+            "nullable": true,
+            "description": "Effective closing date or ISO timestamp."
+          },
+          "closing_date": {
+            "type": "string",
+            "format": "date",
+            "nullable": true
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "closed",
+              "cancelled",
+              "awarded",
+              "unknown"
+            ],
+            "description": "Effective status, evaluated against the saved deadline."
+          },
+          "source_status": {
+            "type": "string",
+            "enum": [
+              "open",
+              "closed",
+              "cancelled",
+              "awarded",
+              "unknown"
+            ]
+          },
+          "first_seen_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": false
+          },
+          "last_seen_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": false
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": false
+          },
+          "seen_in_latest_collection": {
+            "type": "boolean",
+            "description": "Seen in the latest successful collection; not independently verified live status."
+          },
+          "latitude": {
+            "type": "number",
+            "format": "double",
+            "nullable": true,
+            "minimum": -90,
+            "maximum": 90
+          },
+          "longitude": {
+            "type": "number",
+            "format": "double",
+            "nullable": true,
+            "minimum": -180,
+            "maximum": 180
+          },
+          "distance_km": {
+            "type": "number",
+            "format": "double",
+            "nullable": true,
+            "minimum": 0,
+            "description": "Straight-line distance from the configured office in kilometres. For multiple sites this is the maximum estimate."
+          },
+          "distance_min_km": {
+            "type": "number",
+            "format": "double",
+            "nullable": true,
+            "minimum": 0,
+            "description": "Conservative lower distance bound."
+          },
+          "distance_max_km": {
+            "type": "number",
+            "format": "double",
+            "nullable": true,
+            "minimum": 0,
+            "description": "Conservative upper distance bound, used by the radius filter."
+          },
+          "location_verified": {
+            "type": "boolean",
+            "description": "Check location_precision before treating a point as a street address."
+          },
+          "location_precision": {
+            "type": "string",
+            "nullable": true,
+            "example": "gazetteer_locality",
+            "description": "A locality uses a representative point. Multiple sites have no single driving destination."
+          },
+          "match_status": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "needs_review",
+              "rejected",
+              "unclassified"
+            ],
+            "description": "Collection-time scope classification, not a permanent eligibility filter."
+          },
+          "match_reason": {
+            "type": "string",
+            "nullable": true,
+            "maxLength": 128,
+            "description": "Machine-readable reason for review or rejection; null for a confirmed match.",
+            "example": "project_location_not_found"
+          },
+          "electrical_relevant": {
+            "type": "boolean",
+            "nullable": true
+          },
+          "specification_document_count": {
+            "type": "integer",
+            "nullable": true,
+            "minimum": 0
+          }
+        },
+        "required": [
+          "id",
+          "source_id",
+          "external_id",
+          "reference_no",
+          "title",
+          "description",
+          "organisation",
+          "country",
+          "state",
+          "location",
+          "categories",
+          "tender_url",
+          "closing_precision",
+          "published_at",
+          "closing_at",
+          "closing_date",
+          "expires_at",
+          "status",
+          "source_status",
+          "first_seen_at",
+          "last_seen_at",
+          "updated_at",
+          "seen_in_latest_collection",
+          "latitude",
+          "longitude",
+          "distance_km",
+          "distance_min_km",
+          "distance_max_km",
+          "location_verified",
+          "location_precision",
+          "match_status",
+          "match_reason",
+          "electrical_relevant",
+          "specification_document_count"
+        ]
+      },
       "CombinedTender": {
         "allOf": [
           {
-            "$ref": "#/components/schemas/Tender"
+            "$ref": "#/components/schemas/CombinedTenderBase"
           },
           {
             "type": "object",
             "properties": {
               "combined_id": {
                 "type": "integer",
-                "format": "int64"
+                "format": "int64",
+                "minimum": 1,
+                "description": "Unique ID across both storage tables."
               },
               "storage": {
                 "type": "string",
@@ -13922,6 +15396,32 @@
                   "nt",
                   "shared"
                 ]
+              },
+              "opportunity_id": {
+                "type": "integer",
+                "format": "int64",
+                "nullable": true
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "time_left_seconds": {
+                "type": "integer",
+                "nullable": true,
+                "minimum": 0
+              },
+              "manual_fields": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "missing_fields": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               },
               "opening_at": {
                 "type": "string",
@@ -13971,32 +15471,8 @@
                 "type": "string",
                 "nullable": true
               },
-              "cbd_name": {
-                "type": "string",
-                "nullable": true
-              },
-              "cbd_distance_origin": {
-                "type": "string",
-                "nullable": true
-              },
               "deadline_at": {
                 "type": "string",
-                "nullable": true
-              },
-              "opportunity_id": {
-                "type": "integer",
-                "nullable": true
-              },
-              "version": {
-                "type": "integer"
-              },
-              "time_left_seconds": {
-                "type": "integer",
-                "nullable": true
-              },
-              "distance_from_cbd_km": {
-                "type": "number",
-                "format": "double",
                 "nullable": true
               },
               "is_favorite": {
@@ -14013,244 +15489,147 @@
               },
               "is_discarded": {
                 "type": "boolean"
+              },
+              "suburb": {
+                "type": "string",
+                "nullable": true,
+                "maxLength": 128,
+                "example": "Darwin"
+              },
+              "postcode": {
+                "type": "string",
+                "nullable": true,
+                "pattern": "^[0-9]{4}$",
+                "example": "0800",
+                "description": "Australian postcode as text to preserve leading zeroes."
+              },
+              "location_source": {
+                "type": "string",
+                "nullable": true,
+                "example": "gemini",
+                "description": "How the site was identified. Gemini suggestions require independent verification. Other sources include government and manual."
+              },
+              "cbd_name": {
+                "type": "string",
+                "nullable": true,
+                "example": "Darwin CBD",
+                "description": "Configured departure point for the worksite state or territory, or a manual reference."
+              },
+              "cbd_latitude": {
+                "type": "number",
+                "format": "double",
+                "nullable": true,
+                "minimum": -90,
+                "maximum": 90,
+                "example": -12.4634
+              },
+              "cbd_longitude": {
+                "type": "number",
+                "format": "double",
+                "nullable": true,
+                "minimum": -180,
+                "maximum": 180,
+                "example": 130.8456
+              },
+              "distance_from_cbd_km": {
+                "type": "number",
+                "format": "double",
+                "nullable": true,
+                "minimum": 0,
+                "example": 12.345,
+                "description": "Driving kilometres from the CBD to the worksite, or the manual distance. Zero is valid. Null means unavailable."
+              },
+              "driving_duration_minutes": {
+                "type": "number",
+                "format": "double",
+                "nullable": true,
+                "minimum": 0,
+                "example": 15.5,
+                "description": "Estimated travel time for the returned route without live traffic."
+              },
+              "distance_type": {
+                "type": "string",
+                "nullable": true,
+                "enum": [
+                  "driving",
+                  null
+                ],
+                "example": "driving",
+                "description": "Driving for an OpenRouteService route. Null for manual and unavailable distances."
+              },
+              "distance_source": {
+                "type": "string",
+                "nullable": true,
+                "enum": [
+                  "openrouteservice",
+                  "manual",
+                  null
+                ],
+                "example": "openrouteservice"
+              },
+              "cbd_distance_origin": {
+                "type": "string",
+                "enum": [
+                  "openrouteservice",
+                  "manual",
+                  "unknown"
+                ],
+                "example": "openrouteservice"
+              },
+              "route_calculated_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true,
+                "description": "UTC time the driving result was obtained."
+              },
+              "route_attribution": {
+                "type": "string",
+                "nullable": true,
+                "example": "© openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors",
+                "description": "Provider attribution for the returned driving result."
+              },
+              "office_distance_km": {
+                "type": "number",
+                "format": "double",
+                "nullable": true,
+                "minimum": 0,
+                "description": "Separate straight-line distance from the office, used for geographic filtering."
+              },
+              "route_status": {
+                "type": "string",
+                "enum": [
+                  "available",
+                  "manual",
+                  "unverified_site",
+                  "missing_cbd",
+                  "disabled",
+                  "limited",
+                  "unavailable"
+                ],
+                "example": "available",
+                "description": "available means OpenRouteService returned a route. manual preserves a supplied distance. unverified_site means there is no single verified destination. missing_cbd means the origin lacks coordinates. disabled means routing is not configured or enabled. limited means a request limit or cooldown blocked routing. unavailable means no usable driving result was obtained."
               }
             },
             "required": [
               "combined_id",
-              "storage"
+              "storage",
+              "suburb",
+              "postcode",
+              "location_source",
+              "cbd_name",
+              "cbd_latitude",
+              "cbd_longitude",
+              "distance_from_cbd_km",
+              "driving_duration_minutes",
+              "distance_type",
+              "distance_source",
+              "cbd_distance_origin",
+              "route_calculated_at",
+              "route_attribution",
+              "office_distance_km",
+              "route_status"
             ]
           }
-        ]
-      },
-      "CombinedTenderPage": {
-        "type": "object",
-        "properties": {
-          "status_code": {
-            "type": "integer"
-          },
-          "message": {
-            "type": "string"
-          },
-          "count": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "has_more": {
-            "type": "boolean"
-          },
-          "next_cursor": {
-            "type": "integer",
-            "format": "int64",
-            "nullable": true
-          },
-          "results": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/CombinedTender"
-            }
-          },
-          "total": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "source_counts": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "integer",
-              "minimum": 0
-            }
-          },
-          "open_source_counts": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "integer",
-              "minimum": 0
-            }
-          },
-          "sources": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "source_id": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "count": {
-                  "type": "integer"
-                }
-              }
-            }
-          }
-        },
-        "required": [
-          "status_code",
-          "message",
-          "count",
-          "has_more",
-          "next_cursor",
-          "results"
-        ]
-      },
-      "MobileTenderPageRequest": {
-        "type": "object",
-        "properties": {
-          "limit": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 50,
-            "default": 50
-          },
-          "tab": {
-            "type": "string",
-            "enum": [
-              "opening",
-              "favorite",
-              "closing_soon",
-              "all"
-            ],
-            "default": "opening"
-          },
-          "source_id": {
-            "type": "string",
-            "maxLength": 60,
-            "default": "all"
-          },
-          "q": {
-            "type": "string",
-            "maxLength": 200,
-            "default": ""
-          },
-          "cursor": {
-            "type": "string",
-            "description": "Opaque next_cursor from the preceding mobile page."
-          },
-          "favorite_keys": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "maxLength": 600
-            },
-            "maxItems": 5000
-          },
-          "fit_keys": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "maxLength": 600
-            },
-            "maxItems": 5000
-          },
-          "summary_only": {
-            "type": "boolean",
-            "default": false
-          },
-          "published_date": {
-            "type": "string",
-            "description": "today or YYYY-MM-DD"
-          },
-          "published_from": {
-            "type": "string",
-            "description": "Start date or ISO timestamp"
-          },
-          "published_to": {
-            "type": "string",
-            "description": "End date or ISO timestamp"
-          },
-          "state": {
-            "type": "string"
-          },
-          "fit_with": {
-            "type": "string"
-          },
-          "goes_with": {
-            "type": "string"
-          },
-          "assigned_person": {
-            "type": "string"
-          },
-          "type_of_work": {
-            "type": "string"
-          },
-          "closing_days": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 365
-          }
-        }
-      },
-      "MobileTenderPage": {
-        "type": "object",
-        "properties": {
-          "status_code": {
-            "type": "integer"
-          },
-          "message": {
-            "type": "string"
-          },
-          "count": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "has_more": {
-            "type": "boolean"
-          },
-          "next_cursor": {
-            "type": "string",
-            "nullable": true
-          },
-          "results": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/CombinedTender"
-            }
-          },
-          "total": {
-            "type": "integer",
-            "minimum": 0,
-            "description": "Returned on first page only."
-          },
-          "sources": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "properties": {
-                "source_id": {
-                  "type": "string"
-                },
-                "name": {
-                  "type": "string"
-                },
-                "count": {
-                  "type": "integer"
-                }
-              }
-            }
-          },
-          "open_source_counts": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "integer",
-              "minimum": 0
-            }
-          },
-          "source_counts": {
-            "type": "object",
-            "additionalProperties": {
-              "type": "integer",
-              "minimum": 0
-            }
-          }
-        },
-        "required": [
-          "status_code",
-          "message",
-          "count",
-          "has_more",
-          "next_cursor",
-          "results"
         ]
       },
       "MobileTenderSummary": {
@@ -14291,6 +15670,13 @@
               "minimum": 0
             }
           },
+          "open_source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
           "sources": {
             "type": "array",
             "items": {
@@ -14303,9 +15689,59 @@
                   "type": "string"
                 },
                 "count": {
-                  "type": "integer"
+                  "type": "integer",
+                  "minimum": 0
                 }
               }
+            }
+          }
+        },
+        "required": [
+          "status_code",
+          "message",
+          "tab_counts",
+          "source_counts",
+          "open_source_counts",
+          "sources"
+        ]
+      },
+      "CombinedTenderPage": {
+        "type": "object",
+        "properties": {
+          "status_code": {
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": "integer",
+            "format": "int64",
+            "nullable": true
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CombinedTender"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "First page only."
+          },
+          "source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
             }
           },
           "open_source_counts": {
@@ -14314,13 +15750,116 @@
               "type": "integer",
               "minimum": 0
             }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
           }
         },
         "required": [
           "status_code",
           "message",
-          "tab_counts",
-          "source_counts"
+          "count",
+          "has_more",
+          "next_cursor",
+          "results"
+        ]
+      },
+      "CombinedTenderResponse": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/CombinedTenderPage"
+          },
+          {
+            "$ref": "#/components/schemas/MobileTenderSummary"
+          }
+        ]
+      },
+      "MobileTenderPage": {
+        "type": "object",
+        "properties": {
+          "status_code": {
+            "type": "integer"
+          },
+          "message": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "has_more": {
+            "type": "boolean"
+          },
+          "next_cursor": {
+            "type": "string",
+            "nullable": true
+          },
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CombinedTender"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "First page only."
+          },
+          "source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "open_source_counts": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "count": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "status_code",
+          "message",
+          "count",
+          "has_more",
+          "next_cursor",
+          "results"
         ]
       },
       "MobileTenderResponse": {
@@ -14332,6 +15871,101 @@
             "$ref": "#/components/schemas/MobileTenderSummary"
           }
         ]
+      },
+      "MobileTenderPageRequest": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "default": 50
+          },
+          "tab": {
+            "type": "string",
+            "enum": [
+              "opening",
+              "favorite",
+              "favourite",
+              "closing_soon",
+              "all"
+            ],
+            "default": "opening"
+          },
+          "cursor": {
+            "type": "string",
+            "description": "Opaque POST next_cursor. Keep all filters unchanged."
+          },
+          "favorite_keys": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 600
+            },
+            "maxItems": 5000
+          },
+          "fit_keys": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 600
+            },
+            "maxItems": 5000
+          },
+          "source_id": {
+            "type": "string",
+            "maxLength": 60,
+            "default": "all"
+          },
+          "q": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "Search tender text, location, state, suburb or postcode."
+          },
+          "summary_only": {
+            "type": "boolean",
+            "default": false,
+            "description": "Return counts only. No OpenRouteService calls."
+          },
+          "published_date": {
+            "type": "string",
+            "description": "Use today or YYYY-MM-DD without published_from or published_to."
+          },
+          "published_from": {
+            "type": "string",
+            "description": "Start date or ISO timestamp with time zone."
+          },
+          "published_to": {
+            "type": "string",
+            "description": "Last calendar date or exclusive ISO timestamp with time zone."
+          },
+          "closing_days": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 365,
+            "default": 3
+          },
+          "state": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "fit_with": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "goes_with": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "assigned_person": {
+            "type": "string",
+            "maxLength": 512
+          },
+          "type_of_work": {
+            "type": "string",
+            "maxLength": 512
+          }
+        }
       }
     }
   }

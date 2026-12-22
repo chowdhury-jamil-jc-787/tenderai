@@ -1,4 +1,5 @@
 """Pure OpenAPI schema builder; usable without Flask."""
+ATTRIBUTION = '© openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors'
 STATUSES = ['open', 'closed', 'cancelled', 'awarded', 'unknown']
 STATES = ['ACT', 'NSW', 'NT', 'QLD', 'SA', 'TAS', 'VIC', 'WA']
 MATCH_STATUSES = ['confirmed', 'needs_review', 'rejected', 'unclassified']
@@ -93,7 +94,7 @@ def schemas():
     location = {
         'latitude': number(nullable=True, minimum=-90, maximum=90),
         'longitude': number(nullable=True, minimum=-180, maximum=180),
-        'distance_km': {**distance, 'description': 'Straight-line estimate in km; for multiple sites, the maximum site estimate.'},
+        'distance_km': {**distance, 'description': 'Straight-line distance from the configured office in kilometres. For multiple sites this is the maximum estimate.'},
         'distance_min_km': {**distance, 'description': 'Conservative lower distance bound.'},
         'distance_max_km': {**distance, 'description': 'Conservative upper distance bound, used by the radius filter.'},
         'location_verified': boolean(description='Stored geographic verification. May be true for rejected out-of-radius sites; false for unresolved review candidates. Not proof of an exact street address.'),
@@ -133,6 +134,8 @@ def schemas():
         'location', 'published_at', 'closing_at', 'closing_date', 'tender_url',
         'categories', 'status', 'closing_precision', *location,
         'match_status', 'match_reason')})
+    sample['properties'].update(suburb=nullable_text, postcode=nullable_text,
+                                location_source=nullable_text, cbd_name=nullable_text)
     rejected = obj({'reference_no': nullable_text, 'title': string(),
                     'state': nullable_text, 'location': nullable_text,
                     'distance_km': distance, 'distance_min_km': distance,
@@ -143,6 +146,11 @@ def schemas():
             'received', 'unique', 'duplicates_in_response', 'pages',
             'business_candidates', 'location_checks',
             'location_verified', 'selected_location_verified', 'new', 'updated', 'unchanged')},
+        **{key: integer(minimum=0) for key in (
+            'location_reused', 'manual_sites_protected', 'gemini_calls',
+            'gemini_cache_hits', 'gemini_failures', 'gemini_verified')},
+        'driving_route_candidates': integer(minimum=0, description=(
+            'Verified sites with a configured CBD. Driving routes are requested when displaying results.')),
         'selected': integer(minimum=0, description='Confirmed matches only.'),
         'filtered_out': integer(minimum=0, description='All non-confirmed records, including retained review and rejected candidates.'),
         'retained_candidates': integer(minimum=0, description='All retained business candidates across the three classifications.'),
@@ -252,7 +260,7 @@ def build_spec(script_root=''):
                         'Electrical eligibility and classification are determined at collection time. '
                         'Run a successful new collection after changing business filters, geographical scope or base coordinates. '
                         'Use current_only=false for history within the same classification. '
-                        'GET requests never call upstream services.')
+                        'This list uses saved data.')
     confirmed_description = ('Confirmed matches only. The default view enforces configured country, state and radius. '
                              'Unclassified migration records are excluded. ' + list_description)
     review_description = ('Needs-review electrical candidates only. Missing, ambiguous or boundary-overlapping locations are retained. '
@@ -285,9 +293,9 @@ def build_spec(script_root=''):
     spec = {'openapi': '3.0.3',
             'info': {'title': 'TEC Tender API — Version 1', 'version': '1.0.0',
                      'description': ('Official public structured feeds -> electrical and geographical filtering -> MySQL -> REST API. '
-                                     'Business scope is configured in .env (TEC: NSW, 25 km from Ampec Technologies). '
+                                     'Collection scope and office radius are configurable. '
                                      'Unknown or ambiguous sites are retained for review, while geographically rejected candidates are kept separately from confirmed matches. '
-                                     'Feed coverage may be incomplete. GET requests only read saved data. '
+                                     'Feed coverage may be incomplete. Eligible combined pages can request OpenRouteService driving routes. '
                                      'Enter the raw API key without the Bearer prefix. Use CLI or scheduler for long collections.')},
             'servers': [{'url': script_root or '/'}],
             'tags': [{'name': name} for name in ('System', 'Sources', 'Collection', 'Tenders', 'Jobs')],
@@ -298,102 +306,225 @@ def build_spec(script_root=''):
 
 
     from app.openapi_v2 import extend_spec
-    return extend_spec(spec)
-
-# Add the unified list to the existing Swagger documentation.
-_build_spec_before_all_tenders = build_spec
-
-def build_spec(script_root=''):
-    spec = _build_spec_before_all_tenders(script_root)
-    schemas = spec['components']['schemas']
-    schemas['CombinedTender'] = {
-        'allOf': [ref('Tender'), obj({
-            'combined_id': integer(format='int64'),
-            'storage': string(enum=['nt', 'shared']),
-        }, ('combined_id', 'storage'))],
-    }
-    page = page_schema('CombinedTender')
-    page['properties'].update(total=integer(minimum=0),
-        source_counts=count_map(), open_source_counts=count_map())
-    schemas['CombinedTenderPage'] = page
-    spec['paths']['/api/tenders/all'] = {'get': endpoint(
-        'List all stored tenders from every website', 'Tenders', [
-            param('limit', 'integer', minimum=1, maximum=500),
-            param('cursor', 'integer', format='int64', minimum=1,
-                  description='Use the next_cursor from this endpoint.'),
-            param('source_id', example='vendorpanel'),
-            param('q', maxLength=200),
-        ], schema='CombinedTenderPage', description=(
-            'Reads NT and shared tenders using the configured electrical policy. '
-            'Includes all '
-            'statuses. Counts by source are supplied on the first page. '
-            'Each id remains the original table ID; combined_id is globally '
-            'unique across the two tables.'))}
+    spec = extend_spec(spec)
+    _add_combined_tenders(spec)
     return spec
 
-# Mobile pagination uses a JSON body and a string keyset cursor.
-_build_spec_before_mobile_pagination = build_spec
 
-def build_spec(script_root=''):
-    spec = _build_spec_before_mobile_pagination(script_root)
+def _route_fields():
+    """Response fields shared by the dashboard and the combined list."""
+    return {
+        'suburb': string(nullable=True, maxLength=128, example='Darwin'),
+        'postcode': string(nullable=True, pattern='^[0-9]{4}$', example='0800',
+                           description='Australian postcode as text to preserve leading zeroes.'),
+        'location_source': string(nullable=True, example='gemini', description=(
+            'How the site was identified. Gemini suggestions require independent verification. '
+            'Other sources include government and manual.')),
+        'cbd_name': string(nullable=True, example='Darwin CBD', description=(
+            'Configured departure point for the worksite state or territory, or a manual reference.')),
+        'cbd_latitude': number(nullable=True, minimum=-90, maximum=90, example=-12.4634),
+        'cbd_longitude': number(nullable=True, minimum=-180, maximum=180, example=130.8456),
+        'distance_from_cbd_km': number(nullable=True, minimum=0, example=12.345, description=(
+            'Driving kilometres from the CBD to the worksite, or the manual distance. '
+            'Zero is valid. Null means unavailable.')),
+        'driving_duration_minutes': number(nullable=True, minimum=0, example=15.5,
+            description='Estimated travel time for the returned route without live traffic.'),
+        'distance_type': string(nullable=True, enum=['driving', None], example='driving',
+            description='Driving for an OpenRouteService route. Null for manual and unavailable distances.'),
+        'distance_source': string(nullable=True, enum=['openrouteservice', 'manual', None],
+                                  example='openrouteservice'),
+        'cbd_distance_origin': string(enum=['openrouteservice', 'manual', 'unknown'],
+                                      example='openrouteservice'),
+        'route_calculated_at': {**timestamp(), 'description': 'UTC time the driving result was obtained.'},
+        'route_attribution': string(nullable=True, example=ATTRIBUTION,
+                                    description='Provider attribution for the returned driving result.'),
+        'office_distance_km': number(nullable=True, minimum=0, description=(
+            'Separate straight-line distance from the office, used for geographic filtering.')),
+    }
+
+
+def _combined_example(status):
+    """Synthetic data for Swagger UI. Never read credentials or run a provider query."""
+    item = dict(
+        id=42, combined_id=85, storage='shared', opportunity_id=42,
+        source_id='vendorpanel', source='VendorPanel', source_name='VendorPanel',
+        external_id='DEMO-42', reference_no='DEMO-42', title='Electrical upgrade',
+        description='Example worksite for a lighting upgrade.', organisation='Example Council',
+        country='Australia', state='NT', province='NT', location='Darwin NT 0800',
+        suburb='Darwin', postcode='0800', location_source='gemini',
+        location_verified=True, location_precision='gazetteer_locality',
+        latitude=-12.45, longitude=130.85, cbd_name='Darwin CBD',
+        cbd_latitude=-12.4634, cbd_longitude=130.8456,
+        distance_from_cbd_km=12.345, driving_duration_minutes=15.5,
+        distance_source='openrouteservice', distance_type='driving', cbd_distance_origin='openrouteservice',
+        route_status=status, route_calculated_at='2026-12-22T06:30:00Z', route_attribution=ATTRIBUTION,
+        distance_km=None, distance_min_km=None, distance_max_km=None, office_distance_km=None,
+        status='open', source_status='open', workflow='opening', categories=['Electrical'],
+        published_at='2026-12-20T00:00:00Z', closing_at='2027-01-12T03:00:00Z',
+        closing_date=None, closing_precision='datetime', expires_at='2027-01-12T03:00:00Z',
+        first_seen_at='2026-12-20T08:00:00Z', last_seen_at='2026-12-22T06:00:00Z',
+        updated_at='2026-12-20T08:00:00Z', seen_in_latest_collection=True,
+        match_status='confirmed', match_reason=None, electrical_relevant=True,
+        specification_document_count=None, tender_url=None, manual_fields=[], missing_fields=['fit_with'])
+    if status != 'available':
+        item.update(distance_from_cbd_km=None, driving_duration_minutes=None, distance_type=None,
+                    distance_source=None, cbd_distance_origin='unknown', route_calculated_at=None,
+                    route_attribution=None, missing_fields=['distance_from_cbd_km', 'fit_with'])
+    if status == 'manual':
+        item.update(distance_from_cbd_km=0, distance_source='manual', cbd_distance_origin='manual',
+                    manual_fields=['distance_from_cbd_km'], missing_fields=['fit_with'])
+    if status == 'unverified_site':
+        item.update(latitude=None, longitude=None, location_verified=False, location_precision=None,
+                    location_source=None, match_status='needs_review', match_reason='location_unverified')
+    return item
+
+
+def _response_examples():
+    common = dict(status_code=200, message='OK', source_counts={'vendorpanel': 1},
+                  open_source_counts={'vendorpanel': 1},
+                  sources=[dict(source_id='vendorpanel', name='VendorPanel', count=1)])
+    examples = {}
+    for status, label in (
+        ('available', 'Illustrative CBD driving route'),
+        ('manual', 'Manual distance of zero kilometres'),
+        ('unverified_site', 'Worksite awaiting verification'),
+        ('limited', 'Routing paused at a request limit'),
+        ('unavailable', 'No driving result returned'),
+    ):
+        examples[status] = dict(summary=label, value=dict(
+            common, count=1, total=1, has_more=False, next_cursor=None,
+            results=[_combined_example(status)]))
+    examples['summary'] = dict(summary='Summary only, no route calls', value=dict(
+        common, tab_counts=dict(opening=1, favorite=0, closing_soon=0)))
+    return examples
+
+
+def _add_combined_tenders(spec):
     schemas = spec['components']['schemas']
-    if 'CombinedTender' not in schemas:
-        raise RuntimeError('Install the unified GET API documentation first.')
-    keys = array(string(maxLength=600))
-    keys['maxItems'] = 5000
-    schemas['MobileTenderPageRequest'] = obj({
-        'limit': integer(minimum=1, maximum=50, default=50),
-        'tab': string(enum=['opening', 'favorite', 'closing_soon', 'all'], default='opening'),
-        'source_id': string(maxLength=60, default='all'),
-        'q': string(maxLength=200, default=''),
-        'cursor': string(description='Opaque next_cursor from the preceding mobile page.'),
-        'favorite_keys': keys,
-        'fit_keys': keys,
-        'summary_only': boolean(default=False),
-        'published_date': string(
-            description='today or YYYY-MM-DD'
-        ),
-        'published_from': string(
-            description='Start date or ISO timestamp'
-        ),
-        'published_to': string(
-            description='End date or ISO timestamp'
-        ),
-    })
-    page = page_schema('CombinedTender')
-    page['properties']['next_cursor'] = string(nullable=True)
-    page['properties']['total'] = integer(minimum=0, description='Returned on first page only.')
-    schemas['MobileTenderPage'] = page
+    paths = spec['paths']
+    spec['info']['description'] = (
+        'Collect tender feeds and review opportunities. Sign in at /api/auth/login and authorize '
+        'with UserToken using the access token without the Bearer prefix. Legacy integration keys '
+        'are optional. Both methods on /api/tenders/all return worksite details and can request '
+        'driving routes from OpenRouteService. Collection and office-radius filters are separate.')
+    travel = _route_fields()
+    # The V2 opportunity schema is registered before this extension.
+    opportunity = schemas['Opportunity']['properties']
+    opportunity.update(travel, location_verified=boolean(), location_precision=string(nullable=True))
+    edits = schemas['OpportunityFields']['properties']
+    edits['postcode'] = string(pattern='^[0-9]{4}$', example='0800')
+    edits['distance_from_cbd_km']['description'] = 'Manual distance override. Reset it to restore automatic routing.'
+    for p in paths['/api/opportunities']['get']['parameters']:
+        if p['name'] == 'max_distance_km':
+            p['description'] = 'Maximum CBD driving or manual distance in kilometres.'
+
+    # The combined list can return empty descriptions as null and date-only edits.
+    # Keep the stricter original schema on the single-source endpoints.
+    base = schemas['Tender']
+    fields = dict(base['properties'])
+    fields.update(
+        description=string(nullable=True, maxLength=400),
+        published_at=string(nullable=True, description='Effective opening date or ISO timestamp.'),
+        closing_at=string(nullable=True, description='Effective closing date or ISO timestamp.'),
+        state=string(nullable=True, example='NT', description='Australian worksite state or territory.'),
+        location=string(nullable=True, example='Darwin NT 0800', description='Project site or locality.'),
+        location_verified=boolean(description='Check location_precision before treating a point as a street address.'),
+        location_precision=string(nullable=True, example='gazetteer_locality', description=(
+            'A locality uses a representative point. Multiple sites have no single driving destination.')))
+    schemas['CombinedTenderBase'] = obj(fields, base['required'])
+    extra = {
+        'combined_id': integer(format='int64', minimum=1, description='Unique ID across both storage tables.'),
+        'storage': string(enum=['nt', 'shared']),
+        'opportunity_id': integer(format='int64', nullable=True),
+        'version': integer(minimum=0), 'time_left_seconds': integer(nullable=True, minimum=0),
+        'manual_fields': array(string()), 'missing_fields': array(string()),
+        **{key: string(nullable=True) for key in (
+            'opening_at', 'type_of_work', 'source', 'source_name', 'authority_council', 'province',
+            'goes_with', 'assigned_person', 'fit_with', 'workflow', 'favorite_url', 'share_url', 'deadline_at')},
+        **{key: boolean() for key in (
+            'is_favorite', 'team_favorite', 'personal_favorite', 'is_submitted', 'is_discarded')},
+        **travel,
+        'route_status': string(
+            enum=['available', 'manual', 'unverified_site', 'missing_cbd', 'disabled', 'limited', 'unavailable'],
+            example='available', description=(
+                'available means OpenRouteService returned a route. manual preserves a supplied distance. '
+                'unverified_site means there is no single verified destination. missing_cbd means '
+                'the origin lacks coordinates. disabled means routing is not configured or enabled. '
+                'limited means a request limit or cooldown blocked routing. '
+                'unavailable means no usable driving result was obtained.')),
+    }
+    schemas['CombinedTender'] = {'allOf': [
+        ref('CombinedTenderBase'),
+        obj(extra, ('combined_id', 'storage', *travel, 'route_status')),
+    ]}
+
+    counts = dict(source_counts=count_map(), open_source_counts=count_map(),
+                  sources=array(obj({'source_id': string(), 'name': string(), 'count': integer(minimum=0)})))
     schemas['MobileTenderSummary'] = envelope(
         tab_counts=obj({k: integer(minimum=0) for k in ('opening', 'favorite', 'closing_soon')},
-                       ('opening', 'favorite', 'closing_soon')),
-        source_counts=count_map())
-    schemas['MobileTenderResponse'] = {'oneOf': [ref('MobileTenderPage'), ref('MobileTenderSummary')]}
-    operation = endpoint('List mobile tenders with server-side pagination', 'Tenders',
-                         schema='MobileTenderResponse',
-                         description='Read-only POST. Returns up to 50 tenders or tab counts when summary_only is true. Keep filters unchanged when requesting the next cursor.')
-    path = spec['paths']['/api/tenders/all']
-    operation['security'] = path['get']['security']
-    operation['requestBody'] = {'required': True, 'content': {'application/json': {
-        'schema': ref('MobileTenderPageRequest'),
-        'example': {'limit': 50, 'tab': 'opening', 'source_id': 'all'},
-    }}}
-    path['post'] = operation
-    fields = schemas['CombinedTender']['allOf'][1]['properties']
-    for key in ('opening_at','type_of_work','source','source_name','authority_council','province','goes_with',
-                'assigned_person','fit_with','workflow','favorite_url','share_url','cbd_name',
-                'cbd_distance_origin','deadline_at'):
-        fields[key] = string(nullable=True)
-    fields.update(opportunity_id=integer(nullable=True), version=integer(), time_left_seconds=integer(nullable=True),
-                  distance_from_cbd_km=number(nullable=True), is_favorite=boolean(), team_favorite=boolean(),
-                  personal_favorite=boolean(), is_submitted=boolean(), is_discarded=boolean())
-    choices = array(obj({'source_id': string(), 'name': string(), 'count': integer()}))
-    for schema in ('CombinedTenderPage','MobileTenderPage','MobileTenderSummary'):
-        schemas[schema]['properties'].update(sources=choices, open_source_counts=count_map(),source_counts=count_map())
-    extras = ('state','fit_with','goes_with','assigned_person','type_of_work')
-    schemas['MobileTenderPageRequest']['properties'].update({k: string() for k in extras},
-                                                          closing_days=integer(minimum=1, maximum=365))
-    path['get']['parameters'].extend([param(k) for k in (*extras,'tab','published_date','published_from','published_to')])
-    path['get']['parameters'].extend([param('summary_only','boolean'),param('closing_days','integer',minimum=1,maximum=365)])
-    return spec
+                       ('opening', 'favorite', 'closing_soon')), **counts)
+    for page_name, response_name, mobile in (
+        ('CombinedTenderPage', 'CombinedTenderResponse', False),
+        ('MobileTenderPage', 'MobileTenderResponse', True),
+    ):
+        page = page_schema('CombinedTender')
+        if mobile:
+            page['properties']['next_cursor'] = string(nullable=True)
+        page['properties'].update(total=integer(minimum=0, description='First page only.'), **counts)
+        schemas[page_name] = page
+        schemas[response_name] = {'oneOf': [ref(page_name), ref('MobileTenderSummary')]}
 
+    search = 'Search tender text, location, state, suburb or postcode.'
+    common = {
+        'source_id': string(maxLength=60, default='all'),
+        'q': string(maxLength=200, description=search),
+        'summary_only': boolean(default=False, description='Return counts only. No OpenRouteService calls.'),
+        'published_date': string(description='Use today or YYYY-MM-DD without published_from or published_to.'),
+        'published_from': string(description='Start date or ISO timestamp with time zone.'),
+        'published_to': string(description='Last calendar date or exclusive ISO timestamp with time zone.'),
+        'closing_days': integer(minimum=1, maximum=365, default=3),
+        **{key: string(maxLength=512) for key in ('state', 'fit_with', 'goes_with', 'assigned_person', 'type_of_work')},
+    }
+    tabs = ['opening', 'favorite', 'favourite', 'closing_soon', 'all']
+    keys = {**array(string(maxLength=600)), 'maxItems': 5000}
+    schemas['MobileTenderPageRequest'] = obj({
+        'limit': integer(minimum=1, maximum=50, default=50),
+        'tab': string(enum=tabs, default='opening'),
+        'cursor': string(description='Opaque POST next_cursor. Keep all filters unchanged.'),
+        'favorite_keys': keys, 'fit_keys': keys, **common,
+    })
+    params = [
+        param('limit', 'integer', minimum=1, maximum=500,
+              description='Defaults to 100 or the configured page size, whichever is smaller.'),
+        param('cursor', 'integer', format='int64', minimum=1, maximum=9007199254740991,
+              description='Numeric GET next_cursor. Keep all filters unchanged.'),
+        param('tab', enum=tabs, default='all'),
+    ]
+    for name, field in common.items():
+        options = dict(field)
+        params.append(param(name, options.pop('type'), **options))
+
+    description = (
+        'The route starts at cbd_name (cbd_latitude, cbd_longitude) and ends at the verified '
+        'worksite (latitude, longitude). Check location_precision for locality-level results. '
+        'Use distance_from_cbd_km for driving kilometres and driving_duration_minutes for travel time. '
+        'Manual distances take priority. Missing routes return null with a route_status. '
+        'distance_km and office_distance_km measure straight-line distance from the office. '
+        'OpenRouteService may be called for distinct journeys on the selected page. '
+        'A page may be shorter than limit when the route call budget is reached. '
+        'Follow has_more and next_cursor with the same filters. Totals appear on the first page. '
+        'Set summary_only=true to get counts without route calls. '
+        'User tokens include team edits. Integration keys see source records only.')
+    path = paths['/api/tenders/all'] = {
+        'get': endpoint('List tenders with CBD driving distances', 'Tenders', params,
+                        schema='CombinedTenderResponse', description='Uses numeric cursors. ' + description),
+        'post': endpoint('List mobile tenders with CBD driving distances', 'Tenders',
+                         schema='MobileTenderResponse', description='Uses string cursors. ' + description),
+    }
+    path['post']['requestBody'] = {'required': True, 'content': {'application/json': {
+        'schema': ref('MobileTenderPageRequest'),
+        'example': {'limit': 20, 'tab': 'opening', 'source_id': 'all'},
+    }}}
+    for operation in path.values():
+        operation['security'].insert(0, {'UserToken': []})
+        operation['responses']['200']['content']['application/json']['examples'] = _response_examples()

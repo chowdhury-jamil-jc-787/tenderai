@@ -223,10 +223,10 @@ historical opportunity records.
 
 ## CBD Distance
 
-Opportunity Alert calculates straight-line distance from the
-verified project location to a configurable city-centre reference.
-
-Default reference locations:
+GET and POST `/api/tenders/all` return the project state, the configured CBD,
+the verified destination, driving kilometres and estimated driving minutes.
+Collection resolves the site first. A page request checks OpenRouteService
+for the selected journeys. A counts-only request skips routing.
 
 | State | CBD Reference |
 |---|---|
@@ -239,20 +239,57 @@ Default reference locations:
 | NT | Darwin |
 | ACT | Canberra |
 
-CBD names and coordinates can be managed by administrators
-or overridden for individual opportunities.
+The default origins are approximate civic reference points. Administrators can
+change them under `/api/opportunities/settings`. A verified locality may use
+a representative point. Check `location_precision` before relying on a distance
+for estimating. For a custom CBD, supply its name and coordinates together.
 
-The references are approximate city-centre locations rather
-than formal CBD boundaries.
+### Enable the two optional services
 
-Unknown project locations return an unknown distance instead
-of an invented value.
+1. Keep your private `.env` outside version control. Preserve any newer local
+   settings when merging this update. Remove the obsolete
+   `app/services/google_routes.py` from the deployed project.
+2. Use your existing free-tier Gemini key for `GEMINI_API_KEY` and set
+   `GEMINI_LOCATION_ENABLED=true`. Gemini suggests an Australian worksite
+   from public tender text. The resolver independently checks it. Directly
+   verifiable sites can be routed with Gemini disabled.
+3. Request an OpenRouteService Standard key at [HeiGIT](https://account.heigit.org/).
+   Put it in `ORS_API_KEY` and set `ORS_ENABLED=true`. Check the
+   [account limits](https://account.heigit.org/info/plans) and use free-tier
+   accounts for both services. Leave a key empty to disable that service.
+   There is no Google Maps dependency or paid routing fallback.
+4. Pause the API and workers, back up the database, run `python -m app.cli init` and then
+   `python -m app.cli schema-status`. Restart the API and collection worker.
+   Run the next scheduled collection or `python -m app.cli fetch-all` to
+   process incoming tenders. An unchanged feed may wait for its next refresh.
+5. Sign in at `/docs/` and request `GET /api/tenders/all?limit=5`.
+   Check the fields in [the API guide](docs/API.md). Keep keys on the server.
 
-Automatic location resolution remains NSW-focused.
-Interstate and ambiguous locations may require manual input.
+### Usage limits and missing distances
 
-The original Silverwater office distance remains available
-separately for legacy tender APIs.
+| Setting | Default | Meaning |
+|---|---:|---|
+| GEMINI_MAX_CALLS_PER_RUN | 20 | Gemini attempts per collection run |
+| ORS_MAX_CALLS_PER_RUN | 20 | Distinct driving requests per page or operation |
+| ORS_MAX_CALLS_PER_MINUTE | 35 | Shared rolling 60-second limit |
+| ORS_MAX_CALLS_PER_DAY | 1800 | Shared rolling 24-hour limit |
+| ORS_TIMEOUT_SECONDS | 10 | Route request timeout and page time budget in seconds |
+| ORS_CACHE_SECONDS | 3600 | In-memory reuse of successful routes per worker, zero disables reuse |
+
+These are application limits. They cannot account for another deployment using
+the same key. Workers sharing a database reserve attempts in the settings table.
+A quota response pauses new calls. Cached routes may still be available.
+Pages can be shorter than requested. Follow `has_more` and `next_cursor`.
+
+For manual distances, including zero, the response identifies the source as
+`manual` and omits travel time. Unresolved, ambiguous or unavailable routes
+return null metrics. The Silverwater office radius remains a separate
+straight-line measurement. ORS receives coordinates in origin-to-site order.
+The database stores site evidence and manual overrides. Automatic route metrics
+are returned on demand and may expire from memory.
+
+Display `route_attribution` alongside the automatic distance and duration.
+© openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors
 
 ## Authentication and Authorization
 

@@ -18,6 +18,7 @@ from sqlalchemy.engine import URL, make_url
 
 
 ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite'
 WA_HOST = 'www.tenders.wa.gov.au'
 WA_URL = ('https://' + WA_HOST + '/watenders/tender/search/tender-search.action'
           '?action=advanced-tender-search-new-tenders')
@@ -87,6 +88,16 @@ def flag(name, default=False):
         )
 
     return value in {'true', '1'}
+
+
+def gemini_model_name() -> str:
+    # Accept either the short model ID or the Google models/ resource prefix.
+    name = env('GEMINI_MODEL', '').strip().removeprefix('models/')
+    if not name:
+        return DEFAULT_GEMINI_MODEL
+    if not re.fullmatch(r'gemini-[A-Za-z0-9][A-Za-z0-9._-]{0,119}', name):
+        raise ValueError('GEMINI_MODEL must be a Gemini model ID')
+    return name
 
 
 def csv(name):
@@ -479,6 +490,34 @@ class Settings:
     daily_collection: bool = False
     retention_days: int = 0
     nt_workflow: bool = False
+
+    # Optional worksite extraction and CBD-to-worksite driving routes.
+    # Keep both providers independent so a known site can skip Gemini.
+    gemini_api_key: str = field(default='', repr=False)
+    ors_api_key: str = field(default='', repr=False)
+    gemini_model: str = DEFAULT_GEMINI_MODEL
+    gemini_location_enabled: bool = False
+    ors_enabled: bool = False
+    gemini_timeout_seconds: int = 15
+    ors_timeout_seconds: int = 10
+    gemini_max_calls_per_run: int = 20
+    ors_max_calls_per_run: int = 20
+    ors_max_calls_per_minute: int = 35
+    ors_max_calls_per_day: int = 1800
+    ors_cache_seconds: int = 3600
+
+    @property
+    def gemini_location_ready(self) -> bool:
+        return (self.gemini_location_enabled and bool(self.gemini_api_key.strip())
+                and self.gemini_max_calls_per_run > 0)
+
+    @property
+    def ors_ready(self) -> bool:
+        key = self.ors_api_key.strip()
+        return (self.ors_enabled and bool(key) and key.isascii() and key.isprintable()
+                and not any(c.isspace() for c in key) and not key.upper().startswith('YOUR_')
+                and self.ors_max_calls_per_run > 0 and self.ors_max_calls_per_minute > 0
+                and self.ors_max_calls_per_day > 0)
 
     # =====================================================
     # LOAD CONFIGURATION
@@ -1011,7 +1050,21 @@ class Settings:
             daily_collection=flag('DAILY_COLLECTION', True),
             retention_days=number('TENDER_RETENTION_DAYS', 0, 0, 3650),
             nt_workflow=flag('NT_SHARED_WORKFLOW', True),
-            geo_checks_per_run=number('GEO_CHECKS_PER_RUN', 12, 0, 1000)
+            geo_checks_per_run=number('GEO_CHECKS_PER_RUN', 12, 0, 1000),
+
+            # Missing provider keys leave existing collection available.
+            gemini_api_key=env('GEMINI_API_KEY', '').strip(),
+            ors_api_key=env('ORS_API_KEY', '').strip(),
+            gemini_model=gemini_model_name(),
+            gemini_location_enabled=flag('GEMINI_LOCATION_ENABLED', False),
+            ors_enabled=flag('ORS_ENABLED', False),
+            gemini_timeout_seconds=number('GEMINI_TIMEOUT_SECONDS', 15, 1, 120),
+            ors_timeout_seconds=number('ORS_TIMEOUT_SECONDS', 10, 1, 120),
+            gemini_max_calls_per_run=number('GEMINI_MAX_CALLS_PER_RUN', 20, 0, 1000),
+            ors_max_calls_per_run=number('ORS_MAX_CALLS_PER_RUN', 20, 0, 40),
+            ors_max_calls_per_minute=number('ORS_MAX_CALLS_PER_MINUTE', 35, 0, 40),
+            ors_max_calls_per_day=number('ORS_MAX_CALLS_PER_DAY', 1800, 0, 2000),
+            ors_cache_seconds=number('ORS_CACHE_SECONDS', 3600, 0, 86400),
         )
 
 

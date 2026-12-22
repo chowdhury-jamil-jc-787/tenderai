@@ -1,4 +1,8 @@
-"""Read-only, tab-aware keyset pagination for the mobile app."""
+"""GET and POST tender pages with live CBD-to-worksite driving details.
+
+Select and merge both storage tables before routing. Summary requests perform
+only aggregate queries. Provider results are never attached to database rows.
+"""
 from datetime import date, datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import String, and_, case, cast, false, func, or_, select
@@ -6,6 +10,7 @@ from sqlalchemy.orm import defer
 from app.models import NTTender, Tender, SourceState, now
 from app.models_v2 import Favourite, Opportunity
 from app.services import opportunities
+from app.services.ors_routes import ORSRoutesService
 from app.services.queries import bounded_int, tender_dict, boolean
 
 
@@ -222,13 +227,50 @@ def _output(row, op, canonical_id, last_success, starred, team, personal, cfg, c
                 share_url=f'/api/opportunities/{canonical_id}/share.png' if canonical_id else None)
     if op and op.expiry_override is not None:
         data['closing_date'] = view['closing_at'][:10]
-    if op and set(op.overrides).intersection(('latitude','longitude','country','location','state')):
-        data.update(location_verified=view['latitude'] is not None and view['longitude'] is not None,
-                    location_precision='manual' if view['latitude'] is not None else None,
-                    distance_km=None,distance_min_km=None,distance_max_km=None,office_distance_km=None)
+    # effective() has already applied manual worksite and distance overrides.
+    # Do not leave the old office-radius measurements beside a replacement site.
+    if op and opportunities._SITE_FIELDS.intersection(op.overrides or {}):
+        data.update(distance_km=None, distance_min_km=None, distance_max_km=None,
+                    office_distance_km=None)
     if not data['description']:
         data['description'] = None
     return data
+
+
+def _route_page(candidates, limit, cfg, config):
+    """Keep deferred journeys reachable via the existing GET or POST cursor."""
+    page = candidates[:limit]
+    if not cfg.ors_ready or len(page) <= cfg.ors_max_calls_per_run:
+        return page
+
+    # route_key is local. Only distinct eligible journeys use the call budget.
+    # Stop before the first over-budget row, without reordering either feed.
+    seen = set()
+    with ORSRoutesService(cfg, cbd_refs=config['cbd']) as routes:
+        for index, (_, _, item) in enumerate(page):
+            key = routes.route_key(item)
+            if key is None or key in seen:
+                continue
+            if len(seen) >= cfg.ors_max_calls_per_run:
+                return page[:index]
+            seen.add(key)
+    return page
+
+
+def _route_status(item, cfg):
+    """Explain null travel fields without exposing provider responses."""
+    if item['distance_source'] == 'manual':
+        return 'manual'
+    if item['distance_from_cbd_km'] is not None:
+        return 'available'
+    if (not item['location_verified'] or item['location_precision'] == 'multiple'
+            or item['latitude'] is None or item['longitude'] is None):
+        return 'unverified_site'
+    if item['cbd_latitude'] is None or item['cbd_longitude'] is None:
+        return 'missing_cbd'
+    if not cfg.ors_ready:
+        return 'disabled'
+    return 'limited' if item.get('route_status') == 'limited' else 'unavailable'
 
 
 def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
@@ -280,7 +322,16 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
                 return stmt.outerjoin(Opportunity, Opportunity.tender_id == canonical if team else false())
 
             def effective_text(key):
-                return func.coalesce(Opportunity.overrides[key].as_string(), getattr(model, key))
+                if not team:
+                    return getattr(model, key)
+                override = Opportunity.overrides[key].as_string()
+                if key in ('suburb', 'postcode'):
+                    # Match the same locality shown in the effective response.
+                    # An address edit can invalidate both original locality fields.
+                    changed = or_(*(Opportunity.overrides[k].as_string().is_not(None)
+                                    for k in sorted(opportunities._SITE_FIELDS)))
+                    return case((changed, override), else_=getattr(model, key))
+                return func.coalesce(override, getattr(model, key))
 
             published = func.coalesce(Opportunity.opening_override, model.published_at)
             expiry = func.coalesce(Opportunity.expiry_override, model.expires_at, model.closing_at)
@@ -310,7 +361,8 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
                 filters.append(_matches(model, is_nt, fit_keys))
             if term:
                 columns = [effective_text(k) for k in
-                           ('title', 'description', 'organisation', 'reference_no', 'location', 'state')]
+                           ('title', 'description', 'organisation', 'reference_no', 'location', 'state',
+                            'suburb', 'postcode')]
                 columns.extend((model.external_id, model.source_id, cast(model.categories, String)))
                 columns.extend(Opportunity.overrides[k].as_string() for k in
                                ('type_of_work', 'source', 'assigned_person', 'fit_with', 'goes_with'))
@@ -356,7 +408,9 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
             stmt = (joined(select(model, Opportunity, canonical, SourceState.last_success_run_id,
                                   starred.label('starred'), personal.label('personal'), sort.label('stamp')))
                     .outerjoin(SourceState, SourceState.id == model.source_id)
-                    .options(defer(model.raw_payload), defer(model.documents), defer(model.location_details),
+                    # Read evidence in this query so effective() can reject conflicting
+                    # or multiple sites. It never returns the private evidence JSON.
+                    .options(defer(model.raw_payload), defer(model.documents),
                              defer(Opportunity.submission_snapshot))
                     .where(*selected))
             if boundary:
@@ -378,11 +432,19 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
         return dict(tab_counts=counts, source_counts=source_counts, sources=_sources(cfg, source_counts),
                     open_source_counts=open_counts)
     candidates.sort(key=lambda item: item[:2], reverse=not ascending)
-    page, more = candidates[:limit], len(candidates) > limit
+    # The DB transaction has ended. Neither the lookahead row nor discarded
+    # candidates from the other table should produce a billable request.
+    page = _route_page(candidates, limit, cfg, config)
+    more = len(candidates) > len(page)
+    items = [entry[2] for entry in page]
+    if items and cfg.ors_ready:
+        opportunities.add_driving_routes(items, cfg, config, db=db)
+    for item in items:
+        item['route_status'] = _route_status(item, cfg)
     cursor = None
     if more:
         cursor = page[-1][1] if legacy else f'{page[-1][0].isoformat()}|{page[-1][1]}'
-    result = dict(results=[r[2] for r in page], count=len(page), has_more=more, next_cursor=cursor)
+    result = dict(results=items, count=len(items), has_more=more, next_cursor=cursor)
     if boundary is None:
         result.update(total=total, source_counts=source_counts, open_source_counts=open_counts,
                       sources=_sources(cfg, source_counts))

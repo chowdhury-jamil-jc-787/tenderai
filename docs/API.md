@@ -2,9 +2,38 @@
 
 # TEC Tender API V2 integration contract
 
-**Opportunity Alert extension:** see [OPPORTUNITY_API.md](OPPORTUNITY_API.md) for the 11 new REST operations (shared dashboard, edits, workflow, options, CBD, history, PNG). Legacy routes below retain their original contracts. The generated `openapi.json` documents all 60 operations.
+**Opportunity Alert extension:** see [OPPORTUNITY_API.md](OPPORTUNITY_API.md) for the 11 new REST operations (shared dashboard, edits, workflow, options, CBD, history, PNG). Legacy routes below retain their original contracts. The generated `openapi.json` documents the current operations.
 
 Production base URL: `https://tenderai.ampecportal.com`. Local base: `http://127.0.0.1:8080`. The complete, generated OpenAPI schema is in `openapi.json` and served at `/api/openapi.json`. Interactive Swagger: `/docs/`.
+
+## Combined tender results
+
+Use `GET /api/tenders/all?limit=10` or send `{"tab":"all","limit":10}` to
+`POST /api/tenders/all`. For setup see [CBD Distance](../README.md#cbd-distance).
+The response includes the following fields for each item in `results`.
+
+| Fields | Meaning |
+|---|---|
+| `state`, `location`, `suburb`, `postcode` | Project destination |
+| `latitude`, `longitude`, `location_verified`, `location_precision`, `location_source` | Site point and quality of evidence |
+| `cbd_name`, `cbd_latitude`, `cbd_longitude` | Departure point for the state or territory |
+| `distance_from_cbd_km`, `driving_duration_minutes` | Road distance and estimated travel time, with no live traffic |
+| `distance_source`, `distance_type`, `route_calculated_at`, `route_attribution` | Origin of the measurement, travel type, UTC timestamp and display credit |
+| `office_distance_km`, `distance_km` | Separate office radius measurement |
+
+An `available` route uses `distance_source=openrouteservice` and
+`distance_type=driving`. Show the provided attribution with the measurement.
+A `manual` distance has no automatic travel time. Other `route_status` values
+return null driving metrics. Check the site for `unverified_site`, check the
+origin for `missing_cbd`, and check configuration for `disabled`.
+For `limited`, wait for the cooldown or usage window to clear. For
+`unavailable`, the service could not supply a route within the request budget.
+Never replace null with zero or office distance.
+
+Use `summary_only=true` for counts without directions lookups. Continue with
+`next_cursor` while `has_more` is true. GET takes numeric cursors and POST
+takes string cursors. User tokens include permitted edits. Legacy integration
+keys return source data.
 
 ## Response and authentication
 
@@ -41,7 +70,7 @@ Send `Authorization: Bearer <access_token>` with every protected API call. `POST
 | `/api/tenders/review` | Saved needs-review classification queue |
 | `/api/tenders/rejected` | Saved rejected classification queue |
 
-`match_status` and `match_reason` describe the latest collection classification, not permanent eligibility. A row classified outside the former radius can appear in a larger radius query. Geographic bounds use straight-line distance from the configured office, not driving time. `location_verified` is evidence quality, not proof of an exact surveyed address; `distance_max_km` controls conservative inclusion. A missing feed record is not proof of closure. `current_only=true` means membership in the latest successful full feed (including 304 unchanged) for an enabled source. `last_seen_at` records last actual full-feed observation. All filters are SQL queries, not new provider calls. `current_open` stats represent the current configured default view; `current_all_open` counts all current open records. Classification counts are snapshots and can differ from the dynamic view.
+`match_status` and `match_reason` describe the latest collection classification, not permanent eligibility. A row classified outside the former radius can appear in a larger radius query. Geographic bounds use straight-line distance from the configured office, not driving time. `location_verified` is evidence quality, not proof of an exact surveyed address; `distance_max_km` controls conservative inclusion. A missing feed record is not proof of closure. `current_only=true` means membership in the latest successful full feed (including 304 unchanged) for an enabled source. `last_seen_at` records last actual full-feed observation. These legacy list filters run in SQL. Combined tender pages and opportunity views can request driving directions. `current_open` stats represent the current configured default view; `current_all_open` counts all current open records. Classification counts are snapshots and can differ from the dynamic view.
 
 ## Details and documents
 

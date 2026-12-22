@@ -26,7 +26,7 @@ def extend_opportunities(spec):
                            version=version,workflow=string(enum=sorted(WORKFLOWS)),previous_workflow=string(nullable=True),
                            favourite=boolean(),deadline_at=timestamp(),time_left_seconds=integer(nullable=True,minimum=0),
                            is_overdue=boolean(),source_status=string(),closing_precision=string(nullable=True),
-                           cbd_distance_origin=string(enum=['manual','unknown','calculated_straight_line']),
+                           cbd_distance_origin=string(enum=['manual','unknown','openrouteservice']),
                            office_distance_km=number(nullable=True),suggested_fit=string(nullable=True),categories=array(string()),
                            manual_fields=array(string()),missing_fields=array(string()),seen_in_latest_collection=boolean(),
                            first_seen_at=timestamp(),last_seen_at=timestamp(),opening_date_basis=string(),
@@ -78,7 +78,7 @@ def extend_opportunities(spec):
     add('/api/opportunities/{id}','patch','Edit fields or reset to fetched values','OpportunityResponse',parameters=idp,request='OpportunityEdit',permission='tenders.review',description='Only supplied fields change. Reset names remove overrides. Supply coordinate pairs together. Use assigned_user_id OR assigned_person.')
     add('/api/opportunities/{id}/workflow','post','Favourite, discard, submit, restore or reopen','OpportunityResponse',parameters=idp,request='OpportunityWorkflow',permission='tenders.review')
     add('/api/opportunities/{id}/history','get','Opportunity and source revision history','OpportunityHistoryPage',parameters=idp+page)
-    op=add('/api/opportunities/{id}/share.png','get','Download WhatsApp-ready PNG','Envelope',parameters=idp,description='Returns image/png, not a JSON envelope. All dashboard fields and bounded summary excerpts; no upstream calls.')
+    op=add('/api/opportunities/{id}/share.png','get','Download WhatsApp-ready PNG','Envelope',parameters=idp,description='Returns image/png, not a JSON envelope. All dashboard fields and bounded summary excerpts. Driving lookups may run.')
     op['responses']['200']={'description':'PNG image attachment','content':{'image/png':{'schema':string(format='binary')}}}
     add('/api/opportunities/options','get','Reusable dropdown choices and active user names','OpportunityOptions')
     add('/api/opportunities/options/{field}','put','Replace editable custom dropdown choices','OpportunityOptionsResponse',parameters=[param('field','string','path',enum=list(DEFAULT_OPTIONS))],request='OpportunityOptionsUpdate',permission='settings.manage',description='Does not rename previously saved records or delete live source choices.')

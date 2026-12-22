@@ -149,7 +149,17 @@ python -m app.cli jobs --limit 10
 
 The probe reads a public source without writing to the tender database. Source coverage depends on the feed, and optional details can be absent. The electrical filter uses category names, explicit VIC codes and scope terms. It can miss work where a provider gives no electrical evidence. Old unrelated rows are not bulk deleted by the filter. The ten-day policy is separate.
 
-Distances are straight-line estimates to configurable state CBD reference points, not road routes. An exact location match is required. An ambiguous metro region or an unavailable geocoder returns null. Office distance is separate. A manual CBD distance, including zero, takes precedence. A user changing the site should confirm or re-enter the distance.
+### Enable driving distance
+
+Follow the [setup steps](../README.md#cbd-distance) for the private Gemini
+and OpenRouteService keys. Restart the API and worker after updating the
+environment. Open a detailed combined page to see `state`, `cbd_name`,
+`location`, `distance_from_cbd_km`, `driving_duration_minutes` and
+`route_status`. A summary request skips routing. Confirm the destination
+when the precision is a locality. An ambiguous worksite has no automatic
+driving distance. A manual distance, including zero, takes priority.
+The office radius remains separate. See [the API guide](API.md#combined-tender-results).
+
 
 ## 5. Code changes
 
