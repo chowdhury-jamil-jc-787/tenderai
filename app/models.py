@@ -171,6 +171,8 @@ WORKSITE_ROUTE_COLUMNS = (
     'suburb', 'postcode', 'location_source', 'location_input_hash',
     'cbd_name', 'distance_from_cbd_km', 'driving_duration_minutes',
     'distance_source', 'route_input_hash', 'route_calculated_at',
+    'distance_to_cbd_km', 'driving_duration_to_cbd_minutes',
+    'route_to_cbd_input_hash', 'route_to_cbd_calculated_at',
 )
 
 
@@ -316,6 +318,11 @@ class TenderColumns:
     # Calculated time uses the same naive UTC convention as other timestamps.
     route_input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     route_calculated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Independent measurements in worksite-to-capital travel order.
+    distance_to_cbd_km: Mapped[float | None] = mapped_column(Double, nullable=True)
+    driving_duration_to_cbd_minutes: Mapped[float | None] = mapped_column(Double, nullable=True)
+    route_to_cbd_input_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    route_to_cbd_calculated_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     @property
     def distance_type(self) -> str | None:

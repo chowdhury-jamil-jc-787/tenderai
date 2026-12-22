@@ -32,8 +32,9 @@ _ROUTE_RESULTS = (
     'distance_from_cbd_km', 'driving_duration_minutes', 'distance_source',
     'route_calculated_at',
 )
+_RETURN_RESULTS = ('distance_to_cbd_km', 'driving_duration_to_cbd_minutes', 'route_to_cbd_calculated_at')
 _RESPONSE_FIELDS = ('distance_type', 'route_attribution', 'cbd_distance_origin')
-_ROUTE_INPUTS = ('cbd_name', 'route_input_hash')
+_ROUTE_INPUTS = ('cbd_name', 'route_input_hash', 'route_to_cbd_input_hash')
 
 
 def snapshot(row):
@@ -145,7 +146,13 @@ def _prepare_site(data, prev, cfg, now, source_id):
 
     # Never import a road result from feed data, a calculated office distance
     # or a live provider response. User edits in Opportunity.overrides are separate.
-    data.update(dict.fromkeys(_ROUTE_RESULTS))
+    data.update(dict.fromkeys(_ROUTE_RESULTS + _RETURN_RESULTS))
+    if (single and prev is not None and prev.distance_source != 'manual'
+            and data['route_to_cbd_input_hash'] and data['route_to_cbd_input_hash'] == prev.route_to_cbd_input_hash
+            and data['cbd_name'] == prev.cbd_name
+            and all(getattr(prev, f) == data.get(f) for f in ('state', 'latitude', 'longitude'))):
+        for field in _RETURN_RESULTS:
+            data[field] = getattr(prev,field)
     if (single and prev is not None and prev.distance_source == 'openrouteservice'
             and data['route_input_hash'] and data['route_input_hash'] == prev.route_input_hash
             and data['cbd_name'] == prev.cbd_name
@@ -162,7 +169,7 @@ def _prepare_site(data, prev, cfg, now, source_id):
 def source_hash(data):
     # Updating a drive time alone must not create a source revision on replay.
     auto = data.get('distance_source') == 'openrouteservice'
-    return digest({k: None if auto and k in _ROUTE_RESULTS else v for k,v in data.items()
+    return digest({k: None if k in _RETURN_RESULTS or (auto and k in _ROUTE_RESULTS) else v for k,v in data.items()
                    if k not in {'id','content_hash','raw_payload','source_id','first_seen_at',
                                 'last_seen_at','updated_at','last_seen_run_id'}})
 

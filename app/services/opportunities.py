@@ -18,7 +18,7 @@ from app.models_v2 import Opportunity, AppSetting, Favourite, User, TenderRevisi
 from app.errors import NotFound, BusyError
 from app.normalization import STATES, iso, digest, valid_url
 from app.services import accounts, queries as q
-from app.services.ors_routes import ORSRoutesService, api_fields, stored_route
+from app.services.ors_routes import ATTRIBUTION, ORSRoutesService, api_fields, stored_route, worksite_label
 
 # Configurable approximate civic reference points, not authoritative CBD boundaries.
 CBD = {
@@ -31,6 +31,8 @@ CBD = {
     'NT': {'name': 'Darwin CBD', 'latitude': -12.4634, 'longitude': 130.8456},
     'ACT': {'name': 'Canberra City Centre', 'latitude': -35.2809, 'longitude': 149.1300},
 }
+CAPITALS = {'NSW':'Sydney', 'VIC':'Melbourne', 'QLD':'Brisbane', 'WA':'Perth',
+            'SA':'Adelaide', 'TAS':'Hobart', 'NT':'Darwin', 'ACT':'Canberra'}
 DEFAULT_OPTIONS = {'fit_with': ['Ampec', 'TEC', 'IoT', 'Ampec & TEC', 'Under review', 'Not suitable'],
                    'goes_with': [], 'type_of_work': [], 'source': [], 'organisation': [],
                    'state': sorted(CBD), 'assigned_person': [], 'outcome': ['Pending', 'Won', 'Lost']}
@@ -191,6 +193,59 @@ def _site_fields(t, ov, config, values):
                       cbd_distance_origin='manual')
 
 
+def _directions(item, cfg):
+    """Label actual endpoints separately from the state's usual capital."""
+    code = _state_code(item['state'])
+    au = (item['country'] or 'Australia').strip().upper() in ('AU', 'AUS', 'AUSTRALIA')
+    single = (item['location_verified'] and item['location_precision'] != 'multiple'
+              and item['latitude'] is not None and item['longitude'] is not None)
+    site = None
+    if single:
+        site = (worksite_label(item) if item.get('location') or item.get('suburb')
+                else f"Worksite ({item['latitude']:.5f}, {item['longitude']:.5f})")
+    cbd = item['cbd_name']
+    if item['distance_source'] == 'manual':
+        status = 'manual'
+    elif not single:
+        status = 'unverified_site'
+    elif not cbd or item['cbd_latitude'] is None or item['cbd_longitude'] is None:
+        status = 'missing_cbd'
+    elif not cfg.ors_ready:
+        status = 'disabled'
+    else:
+        status = 'unavailable'
+    item.update(state_capital=CAPITALS.get(code) if au else None,
+                route_from_cbd_label=f'{cbd} → {site}' if cbd and site else None,
+                route_to_cbd_label=f'{site} → {cbd}' if cbd and site else None,
+                route_to_cbd_from=site, route_to_cbd_to=cbd,
+                distance_to_cbd_km=None, driving_duration_to_cbd_minutes=None,
+                route_to_cbd_status=status, route_to_cbd_calculated_at=None,
+                distance_to_cbd_source=None, route_to_cbd_is_locality_estimate=False)
+
+
+def _set_return(item, route):
+    if route is None or item['distance_source'] == 'manual':
+        return
+    item.update(distance_to_cbd_km=route['distance_to_cbd_km'],
+                driving_duration_to_cbd_minutes=route['driving_duration_to_cbd_minutes'],
+                distance_to_cbd_source='openrouteservice', route_attribution=ATTRIBUTION,
+                route_to_cbd_status='available',
+                route_to_cbd_calculated_at=iso(route['route_to_cbd_calculated_at']),
+                route_to_cbd_is_locality_estimate=item.get('location_precision') in
+                    ('suburb', 'locality', 'gazetteer_locality', 'named_place'))
+
+
+def _add_returns(items, routes, deadline):
+    # Forward jobs keep priority for existing clients and distance filters.
+    # Both directions share a single time, rate and request budget.
+    pending = [item for item in items if item.get('route_to_cbd_status') == 'unavailable']
+    for item, route in zip(pending, routes.compute_many(pending, deadline=deadline, to_cbd=True)):
+        _set_return(item, route)
+        if route is None and routes.route_key(item, to_cbd=True) in routes.limited:
+            item['route_to_cbd_status'] = 'limited'
+    return items
+
+
 def _set_route(item, route):
     """A live result belongs only to this response, never an ORM row or snapshot."""
     if route is None or item.get('distance_source') == 'manual':
@@ -213,6 +268,7 @@ def add_driving_routes(items, cfg, config, *, db, deadline=None):
             _set_route(item, route)
             if route is None and routes.limited and routes.route_key(item) in routes.limited:
                 item['route_status'] = 'limited'
+        _add_returns(items, routes, deadline)
     return items
 
 
@@ -229,7 +285,7 @@ def _distance_page(db, candidates, cfg, config, limit, maximum, include_unknown)
                     if seen and (routes.calls >= cfg.ors_max_calls_per_run
                                  or deadline - monotonic() < 1):
                         # The next cursor must revisit this candidate with a fresh budget.
-                        return results, index
+                        return _add_returns(results, routes, deadline), index
                     seen[key] = routes.compute(item, deadline=deadline)
                 _set_route(item, seen[key])
                 if key in routes.limited:
@@ -239,8 +295,8 @@ def _distance_page(db, candidates, cfg, config, limit, maximum, include_unknown)
             if within_range:
                 results.append(item)
                 if len(results) == limit:
-                    return results, index + 1
-    return results, len(candidates)
+                    return _add_returns(results, routes, deadline), index + 1
+        return _add_returns(results, routes, deadline), len(candidates)
 
 
 def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
@@ -263,11 +319,13 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
     values['submission_notes'] = ov.get('submission_notes')
     values['outcome'] = ov.get('outcome', 'Pending' if op and op.workflow == 'submitted' else None)
     _site_fields(t, ov, config, values)
+    _directions(values, cfg)
     if (values['location_verified'] and values['distance_from_cbd_km'] is None
             and not (_SITE_FIELDS | _ORIGIN_FIELDS | {'distance_from_cbd_km'}).intersection(ov)):
         saved = stored_route(t, cfg, config['cbd'], at)
         if saved:
             _set_route(values, saved)
+        _set_return(values, stored_route(t, cfg, config['cbd'], at, to_cbd=True))
     workflow = op.workflow if op else 'opening'
     seconds = int((deadline - at).total_seconds()) if deadline else None
     values.update(id=t.id, source_id=t.source_id, external_id=t.external_id,

@@ -229,7 +229,8 @@ def test_national_cbd(db, driving, monkeypatch, method):
     page = _page(client, cfg, method, source_id='wa_tenders')
     rows = {r['external_id']: r for r in page['results']}
     assert set(rows) == {'A', 'B'}
-    assert calls == [(_cbd_point('WA'), {'latitude': -35.02, 'longitude': 117.88})]
+    assert calls[:1] == [(_cbd_point('WA'), {'latitude': -35.02, 'longitude': 117.88})]
+    assert calls[1:] == [calls[0][::-1]]
     site = rows['A']
     assert site['state'] == 'WA' and site['cbd_name'] == 'Perth CBD'
     assert site['location_verified'] and site['location_precision'] == 'gazetteer_locality'
@@ -300,7 +301,8 @@ def test_verified_gemini_site_on_combined_page(db, driving, monkeypatch, method)
     assert item['cbd_name'] == 'Darwin CBD' and item['route_status'] == 'available'
     assert item['distance_from_cbd_km'] == pytest.approx(12.45)
     assert item['driving_duration_minutes'] == pytest.approx(15.5)
-    assert calls == [(_cbd_point('NT'), {'latitude': -12.45, 'longitude': 130.85})]
+    assert calls[:1] == [(_cbd_point('NT'), {'latitude': -12.45, 'longitude': 130.85})]
+    assert calls[1:] == [calls[0][::-1]]
     assert not {'location_details', 'location_input_hash', 'route_input_hash', 'raw_payload'} & item.keys()
 
 
@@ -421,7 +423,9 @@ def test_cbd_reference_and_nulls(db, driving, state, city):
     assert 'distance_from_cbd_km' in disabled['missing_fields'] and not calls
 
     item = mobile_page(db, cfg, {})['results'][0]
-    assert calls == [(point, point)]
+    assert calls == [(point, point), (point, point)]
+    assert item['state_capital'] == city
+    assert item['distance_to_cbd_km'] == item['driving_duration_to_cbd_minutes'] == 0
     assert item['state'] == state and city in item['cbd_name']
     assert (item['cbd_latitude'], item['cbd_longitude']) == (point['latitude'], point['longitude'])
     assert item['route_status'] == 'available' and item['distance_type'] == 'driving'

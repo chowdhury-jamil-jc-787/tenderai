@@ -132,7 +132,8 @@ def test_cbd_distance_no_mandatory_radius_and_manual_edits(db, route_config, rou
     assert calls == []
     point = {'latitude': -33.85, 'longitude': 151.12}
     item = o.edit(db, cfg, tid, uid, 0, point, [])
-    assert len(calls) == 1
+    assert len(calls) == 2
+    assert calls[1]['coordinates'] == calls[0]['coordinates'][::-1]
     assert calls[0]['coordinates'] == [
         [o.CBD['NSW']['longitude'], o.CBD['NSW']['latitude']],
         [point['longitude'], point['latitude']]]
@@ -180,14 +181,14 @@ def test_zero_route_manual_override_and_reset(db, route_config, route_requests):
     point = {key: o.CBD['NSW'][key] for key in ('latitude', 'longitude')}
     item = o.edit(db, route_config, tid, uid, 0, point, [])
     assert item['distance_from_cbd_km'] == item['driving_duration_minutes'] == 0
-    assert item['distance_source'] == 'openrouteservice' and len(calls) == 1
+    assert item['distance_source'] == 'openrouteservice' and len(calls) == 2
     assert 'distance_from_cbd_km' not in item['missing_fields']
     manual = o.edit(db, route_config, tid, uid, item['version'], {'distance_from_cbd_km': 0}, [])
     assert manual['distance_from_cbd_km'] == 0 and manual['distance_source'] == 'manual'
     assert manual['driving_duration_minutes'] is None and manual['route_calculated_at'] is None
-    assert 'distance_from_cbd_km' not in manual['missing_fields'] and len(calls) == 1
+    assert 'distance_from_cbd_km' not in manual['missing_fields'] and len(calls) == 2
     restored = o.edit(db, route_config, tid, uid, manual['version'], {}, ['distance_from_cbd_km'])
-    assert restored['distance_source'] == 'openrouteservice' and len(calls) == 1
+    assert restored['distance_source'] == 'openrouteservice' and len(calls) == 2
     assert restored['distance_from_cbd_km'] == 0
     with db.transaction() as s:
         tender = s.get(Tender, tid)
@@ -212,7 +213,7 @@ def test_unavailable_routes_keep_office_distance_separate(db, route_config, rout
         tender.location_details = {'verified': True, 'state': 'NSW'}
         tender.distance_km = 7.5
     item = o.details(db, cfg, tid)
-    assert len(calls) == (0 if failure in ('disabled', 'missing_key') else 1)
+    assert len(calls) == (0 if failure in ('disabled', 'missing_key') else 2 if failure == 'no_route' else 1)
     assert item['office_distance_km'] == 7.5 and item['location_verified']
     assert item['cbd_distance_origin'] == 'unknown'
     assert 'distance_from_cbd_km' in item['missing_fields']

@@ -320,6 +320,22 @@ def _route_fields():
         'location_source': string(nullable=True, example='gemini', description=(
             'How the site was identified. Gemini suggestions require independent verification. '
             'Other sources include government and manual.')),
+        'state_capital': string(nullable=True, example='Darwin',
+            description='Capital of the Australian worksite state or territory. The configured reference is cbd_name.'),
+        'route_from_cbd_label': string(nullable=True, example='Darwin CBD → Darwin NT 0800'),
+        'route_to_cbd_label': string(nullable=True, example='Darwin NT 0800 → Darwin CBD'),
+        'route_to_cbd_from': string(nullable=True, example='Darwin NT 0800'),
+        'route_to_cbd_to': string(nullable=True, example='Darwin CBD'),
+        'distance_to_cbd_km': number(nullable=True, minimum=0, example=13.02,
+            description='Independent road distance from the verified worksite to the CBD.'),
+        'driving_duration_to_cbd_minutes': number(nullable=True, minimum=0, example=17.2,
+            description='Estimated worksite-to-CBD driving minutes without live traffic.'),
+        'route_to_cbd_status': string(example='available',
+            enum=['available', 'unverified_site', 'manual', 'missing_cbd', 'disabled', 'limited', 'unavailable'],
+            description='Return journey only. A manual outbound distance suppresses automatic routing.'),
+        'route_to_cbd_is_locality_estimate': boolean(description='The return starts at a representative point.'),
+        'distance_to_cbd_source': string(nullable=True, enum=['openrouteservice', None], example='openrouteservice'),
+        'route_to_cbd_calculated_at': {**timestamp(), 'description':'UTC time of the return route measurement.'},
         'cbd_name': string(nullable=True, example='Darwin CBD', description=(
             'Configured departure point for the worksite state or territory, or a manual reference.')),
         'cbd_latitude': number(nullable=True, minimum=-90, maximum=90, example=-12.4634),
@@ -356,6 +372,11 @@ def _combined_example(status):
         latitude=-12.45, longitude=130.85, cbd_name='Darwin CBD',
         cbd_latitude=-12.4634, cbd_longitude=130.8456,
         distance_from_cbd_km=12.345, driving_duration_minutes=15.5,
+        state_capital='Darwin', route_from_cbd_label='Darwin CBD → Darwin NT 0800',
+        route_to_cbd_label='Darwin NT 0800 → Darwin CBD', route_to_cbd_from='Darwin NT 0800',
+        route_to_cbd_to='Darwin CBD', distance_to_cbd_km=13.02, driving_duration_to_cbd_minutes=17.2,
+        route_to_cbd_status=status, route_to_cbd_is_locality_estimate=status=='available',
+        distance_to_cbd_source='openrouteservice', route_to_cbd_calculated_at='2026-12-22T06:30:03Z',
         distance_source='openrouteservice', distance_type='driving', cbd_distance_origin='openrouteservice',
         route_status=status, route_calculated_at='2026-12-22T06:30:00Z', route_attribution=ATTRIBUTION,
         distance_km=None, distance_min_km=None, distance_max_km=None, office_distance_km=None,
@@ -368,6 +389,8 @@ def _combined_example(status):
         specification_document_count=None, tender_url=None, manual_fields=[], missing_fields=['fit_with'])
     if status != 'available':
         item.update(distance_from_cbd_km=None, driving_duration_minutes=None, distance_type=None,
+                    distance_to_cbd_km=None, driving_duration_to_cbd_minutes=None,
+                    distance_to_cbd_source=None, route_to_cbd_calculated_at=None,
                     distance_source=None, cbd_distance_origin='unknown', route_calculated_at=None,
                     route_attribution=None, missing_fields=['distance_from_cbd_km', 'fit_with'])
     if status == 'manual':
@@ -375,6 +398,7 @@ def _combined_example(status):
                     manual_fields=['distance_from_cbd_km'], missing_fields=['fit_with'])
     if status == 'unverified_site':
         item.update(latitude=None, longitude=None, location_verified=False, location_precision=None,
+                    route_to_cbd_from=None, route_from_cbd_label=None, route_to_cbd_label=None,
                     location_source=None, match_status='needs_review', match_reason='location_unverified')
     return item
 
@@ -507,9 +531,11 @@ def _add_combined_tenders(spec):
         params.append(param(name, options.pop('type'), **options))
 
     description = (
-        'The route starts at cbd_name (cbd_latitude, cbd_longitude) and ends at the verified '
+        'The outbound route starts at cbd_name (cbd_latitude, cbd_longitude) and ends at the verified '
         'worksite (latitude, longitude). Check location_precision for locality-level results. '
         'Use distance_from_cbd_km for driving kilometres and driving_duration_minutes for travel time. '
+        'The reverse trip is calculated separately. Use route_to_cbd_label, distance_to_cbd_km, '
+        'driving_duration_to_cbd_minutes and route_to_cbd_status for worksite to CBD. '
         'Manual distances take priority. Missing routes return null with a route_status. '
         'distance_km and office_distance_km measure straight-line distance from the office. '
         'OpenRouteService may be called for distinct journeys on the selected page. '

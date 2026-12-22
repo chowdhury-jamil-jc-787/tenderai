@@ -173,7 +173,7 @@ def _with_location(record, match, reason):
         location_verified=False, location_precision=None,
         location_details=None, suburb=None, postcode=None,
         location_source=None, location_input_hash=None,
-        cbd_name=None, route_input_hash=None,
+        cbd_name=None, route_input_hash=None, route_to_cbd_input_hash=None,
         match_status=classification, match_reason=reason,
     )
     if match is not None:
@@ -204,6 +204,8 @@ def _with_location(record, match, reason):
         match = dict(match)
         for field in ('distance_from_cbd_km', 'driving_duration_minutes',
                       'distance_source', 'route_calculated_at', 'route_input_hash',
+                      'distance_to_cbd_km', 'driving_duration_to_cbd_minutes',
+                      'route_to_cbd_input_hash', 'route_to_cbd_calculated_at',
                       'distance_type', 'cbd_name'):
             match.pop(field, None)
         site = verified_site_fields(match) if verified else None
@@ -329,6 +331,7 @@ def _add_route_inputs(data, routes):
     if not key:
         return False
     data['route_input_hash'] = key
+    data['route_to_cbd_input_hash'] = routes.route_key(data, to_cbd=True)
     data['cbd_name'] = routes.cbd_refs[data['state']]['name'].strip()
     return True
 

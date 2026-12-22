@@ -224,7 +224,20 @@ historical opportunity records.
 ## CBD Distance
 
 GET and POST `/api/tenders/all` return the project state, the configured CBD,
-the verified destination, driving kilometres and estimated driving minutes.
+the verified worksite and separate road distances and driving times in both directions.
+The state selects the capital by default. Existing custom CBD references are respected.
+
+| Direction | Display label | Kilometres | Minutes |
+|---|---|---|---|
+| Capital CBD to worksite | `route_from_cbd_label` | `distance_from_cbd_km` | `driving_duration_minutes` |
+| Worksite to capital CBD | `route_to_cbd_label` | `distance_to_cbd_km` | `driving_duration_to_cbd_minutes` |
+
+Check `route_status` and `route_to_cbd_status` separately. One-way streets can make the
+two journeys different. Each uncached direction uses its own ORS request under the
+same limits. Existing distance filters still use the outbound measurement.
+The deployment workflow runs `python -m app.cli init` to add four nullable columns
+to each tender table. The worker starts a fresh pass after the upgrade.
+
 Collection resolves the site first. A page request checks OpenRouteService
 for the selected journeys. A counts-only request skips routing.
 
@@ -284,13 +297,14 @@ Pages can be shorter than requested. Follow `has_more` and `next_cursor`.
 For manual distances, including zero, the response identifies the source as
 `manual` and omits travel time. Unresolved, ambiguous or unavailable routes
 return null metrics. The Silverwater office radius remains a separate
-straight-line measurement. ORS receives coordinates in origin-to-site order.
+straight-line measurement. ORS receives each coordinate pair in travel order.
 The main worker scans existing tenders after deployment and checks for new
 collections, imports and policy changes. The pass runs in short batches and
 resumes after restart. It refreshes unchanged data daily. Temporary failures
 are retried on a later pass. It does not reset feed intervals or last-seen dates.
 An authorised GET /api/worker/status returns site_refresh progress. Totals count
-physical rows, including NT workflow mirrors.
+physical rows, including NT workflow mirrors. The `routed` and `routed_to_cbd`
+totals count available outbound and return trips respectively.
 
 The worker saves verified project sites and ORS results in the existing columns.
 Results are reused only while the origin, site, routing options and configured
@@ -302,7 +316,7 @@ perform routing. The credentials and the configured call caps remain in force.
 In GET and POST /api/tenders/all, location_issue explains missing site evidence.
 A state alone does not supply a destination. route_is_locality_estimate indicates
 a drive to a representative locality, not a specific property entrance. For a
-locality only, an ORS destination snap failure can trigger one budgeted retry
+locality only, an ORS worksite snap failure can trigger one budgeted retry
 within 1 km of that locality point. No straight-line fallback is used.
 
 Display `route_attribution` alongside the automatic distance and duration.

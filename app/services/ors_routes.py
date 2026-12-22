@@ -69,11 +69,16 @@ class _Journey:
     origin: tuple[float, float]
     destination: tuple[float, float]
     locality: bool = False
+    to_cbd: bool = False
+
+    def inbound(self):
+        return _Journey(self.state, self.cbd_name, self.destination, self.origin, self.locality, True)
 
     @property
     def key(self) -> str:
         # Identifies the actual routing inputs, independently of the tender ID.
-        return digest(["ors-driving-car-v3", self.locality, self.state, self.cbd_name, self.origin,
+        profile = "ors-driving-car-to-cbd-v1" if self.to_cbd else "ors-driving-car-v3"
+        return digest([profile, self.locality, self.state, self.cbd_name, self.origin,
                        self.destination, _OPTIONS])
 
     def request(self):
@@ -81,7 +86,12 @@ class _Journey:
         return dict(_OPTIONS, coordinates=[list(self.origin[::-1]), list(self.destination[::-1])])
 
 
-def _journey(record, refs, overrides=None):
+def _journey(record, refs, overrides=None, *, to_cbd=False):
+    outbound = _outbound(record, refs, overrides)
+    return outbound.inbound() if outbound and to_cbd else outbound
+
+
+def _outbound(record, refs, overrides=None):
     ov = _get(record, "overrides") if overrides is None else overrides
     if ov is None:
         ov = {}
@@ -146,22 +156,30 @@ def _journey(record, refs, overrides=None):
                     _get(record, "location_precision") == "gazetteer_locality" and not _SITE_KEYS.intersection(ov))
 
 
-def stored_route(row, cfg, refs, at):
-    """Reuse only a fresh worker result for the identical directed journey."""
-    if not cfg.ors_ready or cfg.ors_cache_seconds <= 0 or _get(row,"distance_source") != "openrouteservice":
+def stored_route(row, cfg, refs, at, *, to_cbd=False):
+    """Validate one direction even if the other direction has no route."""
+    if not cfg.ors_ready or cfg.ors_cache_seconds <= 0:
         return None
-    stamp = _get(row,"route_calculated_at")
-    if not isinstance(stamp,datetime) or not 0 <= (at-stamp).total_seconds() < cfg.ors_cache_seconds:
+    if to_cbd:
+        distance, duration = "distance_to_cbd_km", "driving_duration_to_cbd_minutes"
+        fingerprint, timestamp = "route_to_cbd_input_hash", "route_to_cbd_calculated_at"
+    else:
+        if _get(row, "distance_source") != "openrouteservice":
+            return None
+        distance, duration = "distance_from_cbd_km", "driving_duration_minutes"
+        fingerprint, timestamp = "route_input_hash", "route_calculated_at"
+    stamp = _get(row, timestamp)
+    if not isinstance(stamp, datetime) or not 0 <= (at-stamp).total_seconds() < cfg.ors_cache_seconds:
         return None
-    journey = _journey(row, refs)
-    if not journey or journey.key != _get(row,"route_input_hash") or journey.cbd_name != _get(row,"cbd_name"):
+    journey = _journey(row, refs, to_cbd=to_cbd)
+    if not journey or journey.key != _get(row, fingerprint) or journey.cbd_name != _get(row, "cbd_name"):
         return None
-    fields = ("cbd_name","distance_from_cbd_km","driving_duration_minutes","distance_source",
-              "route_input_hash","route_calculated_at")
-    result = {f:_get(row,f) for f in fields}
-    if any(type(v) not in (int,float) or not math.isfinite(v) or v<0 for v in
-           (result["distance_from_cbd_km"], result["driving_duration_minutes"])):
+    result = {f:_get(row, f) for f in (distance, duration, fingerprint, timestamp)}
+    if any(type(v) not in (int,float) or not math.isfinite(v) or v < 0
+           for v in (result[distance], result[duration])):
         return None
+    if not to_cbd:
+        result.update(cbd_name=journey.cbd_name, distance_source="openrouteservice")
     return result
 
 
@@ -184,6 +202,13 @@ def _parse(payload, journey):
     if any(type(x) not in (float, int) or not 0 <= x <= 2_147_483_647
            for x in (metres, seconds)):
         raise ValueError("Invalid driving metrics")
+    if journey.to_cbd:
+        return {
+            "distance_to_cbd_km": metres / 1000,
+            "driving_duration_to_cbd_minutes": round(seconds / 60, 2),
+            "route_to_cbd_input_hash": journey.key,
+            "route_to_cbd_calculated_at": datetime.now(timezone.utc).replace(tzinfo=None),
+        }
     return {
         "cbd_name": journey.cbd_name,
         "distance_from_cbd_km": metres / 1000,
@@ -192,6 +217,22 @@ def _parse(payload, journey):
         "route_input_hash": journey.key,
         "route_calculated_at": datetime.now(timezone.utc).replace(tzinfo=None),
     }
+
+
+def worksite_label(record):
+    """Keep the supplied site label and add missing locality details once."""
+    location = str(record.get('location') or '').strip()
+    if not location and not record.get('suburb'):
+        location = 'Worksite not specified'
+    words = ' ' + ' '.join(location.casefold().replace(',', ' ').split()) + ' '
+    locality = []
+    for key in ('suburb', 'state', 'postcode'):
+        part = str(record.get(key) or '').strip()
+        if part and f' {part.casefold()} ' not in words:
+            locality.append(part)
+    if locality:
+        location += (', ' if location else '') + ' '.join(locality)
+    return location
 
 
 def api_fields(route: Mapping | None) -> dict[str, Any]:
@@ -311,9 +352,9 @@ class ORSRoutesService:
             self._client.close()
             self._client = None
 
-    def route_key(self, record, *, overrides=None) -> str | None:
+    def route_key(self, record, *, overrides=None, to_cbd=False) -> str | None:
         """Input fingerprint for comparing two proposed journeys, without HTTP."""
-        journey = _journey(record, self.cbd_refs, overrides)
+        journey = _journey(record, self.cbd_refs, overrides, to_cbd=to_cbd)
         return journey.key if journey else None
 
     def _request(self, journey, timeout, deadline, *, wider=False):
@@ -323,7 +364,7 @@ class ORSRoutesService:
         headers = {"Authorization": self.cfg.ors_api_key.strip(), "Accept": "application/json"}
         payload = journey.request()
         if wider:
-            payload["radiuses"] = [350,1000]
+            payload["radiuses"] = [1000,350] if journey.to_cbd else [350,1000]
         with self._client.stream("POST", _ENDPOINT, headers=headers,
                                  json=payload, timeout=timeout) as response:
             # Avoid repeating credential, quota or service failures across a batch.
@@ -331,7 +372,7 @@ class ORSRoutesService:
                 self._paused = True
                 self._quota_blocked = response.status_code == 429
                 _budget(self.db, self.cfg, pause=_retry_seconds(response.headers.get("Retry-After")))
-            # Only ORS code 2010 (no nearby road) at the destination may expand
+            # Only ORS code 2010 (no nearby road) at the worksite may expand
             # a representative locality search. Never move a precise/manual site.
             can_expand = (not wider and journey.locality and response.status_code in (400,404))
             if not can_expand:
@@ -347,8 +388,9 @@ class ORSRoutesService:
                 payload = json.loads(data)
                 err = payload.get("error") if isinstance(payload,dict) else None
                 message = str(err.get("message","")).lower() if isinstance(err,dict) else ""
+                site_index = 0 if journey.to_cbd else 1
                 if not (isinstance(err,dict) and err.get("code")==2010 and
-                        ("point 1:" in message or "coordinate 1:" in message)):
+                        (f"point {site_index}:" in message or f"coordinate {site_index}:" in message)):
                     response.raise_for_status()
         if can_expand:
             if (self.calls >= self.cfg.ors_max_calls_per_run
@@ -409,16 +451,16 @@ class ORSRoutesService:
             _cached(self.db, key, self.cfg.ors_cache_seconds, result)
         return result
 
-    def compute(self, record, *, overrides=None, deadline: float | None = None) -> dict | None:
+    def compute(self, record, *, overrides=None, to_cbd=False, deadline: float | None = None) -> dict | None:
         """Return road distance and duration, or None. The input is never edited."""
-        return self._compute(_journey(record, self.cbd_refs, overrides), deadline)
+        return self._compute(_journey(record, self.cbd_refs, overrides, to_cbd=to_cbd), deadline)
 
-    def compute_many(self, records: Iterable, *, deadline: float | None = None) -> list:
+    def compute_many(self, records: Iterable, *, to_cbd=False, deadline: float | None = None) -> list:
         """One result per input in order. Coalesce identical journeys in this batch."""
         results = []
         first_index = {}
         for record in records:
-            journey = _journey(record, self.cbd_refs)
+            journey = _journey(record, self.cbd_refs, to_cbd=to_cbd)
             if journey is not None and journey in first_index:
                 self.duplicates += 1
                 first = results[first_index[journey]]

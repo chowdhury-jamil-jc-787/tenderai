@@ -42,7 +42,12 @@ def test_mysql_additive_upgrade_and_auth(cfg):
         with db.engine.begin() as connection:
             connection.exec_driver_sql('ALTER TABLE ti_v1_tenders DROP COLUMN specification_document_count')
             connection.exec_driver_sql('ALTER TABLE ti_v1_sources DROP COLUMN feed_etag')
+            for table in ('ti_v1_tenders','ti_v1_nt_tenders'):
+                for col in ('distance_to_cbd_km','driving_duration_to_cbd_minutes',
+                            'route_to_cbd_input_hash','route_to_cbd_calculated_at'):
+                    connection.exec_driver_sql(f'ALTER TABLE {table} DROP COLUMN {col}')
         db.initialize(); db.initialize()
+        assert db.schema_status()['schema'] == 'ready'
         assert queries.tender_detail(db,saved)['id']==saved
         assert 'specification_document_count' in {c['name'] for c in inspect(db.engine).get_columns('ti_v1_tenders')}
         assert collector.collect(db,cfg,'vendorpanel',adapter=Feed([raw(specification_document_count=2)]))['status']=='succeeded'

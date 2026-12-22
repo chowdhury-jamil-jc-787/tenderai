@@ -71,19 +71,8 @@ def _travel(record):
 
 
 def _destination(record):
-    """Keep the supplied site label and add missing locality details once."""
-    location = str(record.get('location') or '').strip()
-    if not location and not record.get('suburb'):
-        location = 'Worksite not specified'
-    words = ' ' + ' '.join(location.casefold().replace(',', ' ').split()) + ' '
-    locality = []
-    for key in ('suburb', 'state', 'postcode'):
-        part = str(record.get(key) or '').strip()
-        if part and f' {part.casefold()} ' not in words:
-            locality.append(part)
-    if locality:
-        location += (', ' if location else '') + ' '.join(locality)
-    return location
+    from app.services.ors_routes import worksite_label
+    return worksite_label(record)
 
 
 def render_png(record, zone='Australia/Sydney'):
@@ -182,12 +171,28 @@ def render_png(record, zone='Australia/Sydney'):
             note += '\nRoute ends at a representative point in the locality.'
         elif record.get('location_precision') == 'named_place':
             note += '\nRoute ends at a representative point for the named place.'
+    inbound = (record.get('route_to_cbd_status') == 'available'
+               and record.get('distance_to_cbd_source') == 'openrouteservice'
+               and record.get('location_verified') and record.get('location_precision') != 'multiple')
+    km = _metric(record.get('distance_to_cbd_km')) if inbound else None
+    mins = _metric(record.get('driving_duration_to_cbd_minutes')) if inbound else None
+    if km is not None and distance == 'Unavailable':
+        from app.services.ors_routes import ATTRIBUTION
+        note = 'Outbound route unavailable.\n' + ATTRIBUTION
+        if record.get('route_to_cbd_is_locality_estimate'):
+            note += '\nReturn route starts at a representative locality point.'
     note_lines = wrap(note, fonts['small'])
     travel = [
         row(('FROM  /  CBD', record.get('cbd_name'))),
         row(('TO  /  PROJECT LOCATION', _destination(record))),
         row((label, distance), ('EST. DRIVING TIME', duration), style='metric'),
     ]
+    if 'route_to_cbd_status' in record:
+        travel.extend([
+            row(('RETURN  /  WORKSITE TO CBD', record.get('route_to_cbd_label'))),
+            row(('DRIVING DISTANCE', 'Unavailable' if km is None else _quantity(km, 3) + ' km'),
+                ('EST. DRIVING TIME', _duration(mins)), style='metric'),
+        ])
     details = [
         row(('CLOSING', date_text(record.get('closing_at') or record.get('closing_date'))), ('TIME LEFT', remaining)),
         row(('OPENING', date_text(record.get('opening_at') or record.get('published_at'))), ('STATE / TERRITORY', record.get('state'))),

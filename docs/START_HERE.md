@@ -155,7 +155,10 @@ Follow the [setup steps](../README.md#cbd-distance) for the private Gemini
 and OpenRouteService keys. Restart the API and worker after updating the
 environment. Open a detailed combined page to see `state`, `cbd_name`,
 `location`, `distance_from_cbd_km`, `driving_duration_minutes` and
-`route_status`. A summary request skips routing. Confirm the destination
+`route_status`. For the drive back, read `route_to_cbd_label`,
+`distance_to_cbd_km`, `driving_duration_to_cbd_minutes` and `route_to_cbd_status`.
+The worksite state selects the default `state_capital`. The actual named CBD
+can be customised. A summary request skips routing. Confirm the destination
 when the precision is a locality. An ambiguous worksite has no automatic
 driving distance. A manual distance, including zero, takes priority.
 The office radius remains separate. See [the API guide](API.md#combined-tender-results).

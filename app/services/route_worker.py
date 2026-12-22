@@ -42,6 +42,12 @@ def _claim(db, cfg, refs):
         state = dict(row.value)
         if state.get('until',0)>stamp:
             return None
+        # Start once at the beginning after the two-direction upgrade.
+        if state.get('route_format') != 2:
+            state = {}
+        if state.get('resume_after',0)>stamp:
+            return None
+        state.pop('resume_after',None)
         if not state.get('active'):
             # A new successful source run, import, filter or CBD edit triggers
             # another pass even when the daily collection gate is closed.
@@ -49,10 +55,10 @@ def _claim(db, cfg, refs):
                 select(SourceState.id,SourceState.last_success_run_id)))
             version = digest([runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
                               cfg.country,cfg.statuses,cfg.electrical_only,cfg.gemini_model,
-                              cfg.gemini_location_ready,cfg.ors_ready,cfg.base_latitude,cfg.base_longitude])
+                              cfg.gemini_location_ready,cfg.ors_ready,cfg.ors_cache_seconds,cfg.base_latitude,cfg.base_longitude])
             if state.get('version') == version and state.get('next',0)>stamp:
                 return None
-            state = dict(version=version, started_at=iso(now()), active=True, table=0,
+            state = dict(route_format=2, version=version, started_at=iso(now()), active=True, table=0,
                          cursor=0, totals={}, limits=[s.scalar(select(func.max(m.id))) or 0 for m in MODELS])
         state.update(token=uuid4().hex,until=stamp+max(180,cfg.lease_seconds))
         row.value = state
@@ -94,7 +100,8 @@ def _guard(s, row, lock=False):
 
 def _token(row):
     return (row.identity_key,row.content_hash,row.updated_at,row.last_seen_run_id,
-            row.state,row.latitude,row.longitude,row.route_input_hash,row.route_calculated_at)
+            row.state,row.latitude,row.longitude,row.route_input_hash,row.route_calculated_at,
+            row.route_to_cbd_input_hash,row.route_to_cbd_calculated_at)
 
 
 def _commit(db, row, data, state):
@@ -150,20 +157,24 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
     if data.get('state'):
         totals['with_state']+=1
     if cfg.ors_ready:
-        route = stored_route(data,cfg,routes.cbd_refs,now())
-        key = routes.route_key(data)
-        if key and not route and cfg.ors_cache_seconds:
-            route = routes.compute(data,deadline=deadline)
-            if not route:
-                totals['unavailable']+=1
-                retry |= bool(routes.limited or routes.failures or routes.skipped)
-        if route:
-            data.update(route)
-            totals['routed']+=1
-        elif key != data.get('route_input_hash') or not key or not cfg.ors_cache_seconds:
-            data.update(dict.fromkeys(ingest._ROUTE_RESULTS))
-        data['route_input_hash'] = key
-        data['cbd_name'] = routes.cbd_refs[data['state']]['name'].strip() if key else None
+        for inbound, fingerprint, results, counted, missing in (
+            (False, 'route_input_hash', ingest._ROUTE_RESULTS, 'routed', 'unavailable'),
+            (True, 'route_to_cbd_input_hash', ingest._RETURN_RESULTS, 'routed_to_cbd', 'unavailable_to_cbd'),
+        ):
+            route = stored_route(data,cfg,routes.cbd_refs,now(),to_cbd=inbound)
+            key = routes.route_key(data,to_cbd=inbound)
+            if key and not route and cfg.ors_cache_seconds:
+                route = routes.compute(data,deadline=deadline,to_cbd=inbound)
+                if not route:
+                    totals[missing]+=1
+                    retry |= bool(routes.limited or routes.failures or routes.skipped)
+            if route:
+                data.update(route)
+                totals[counted]+=1
+            else:
+                data.update(dict.fromkeys(results))
+            data[fingerprint] = key
+        data['cbd_name'] = routes.cbd_refs[data['state']]['name'].strip() if data['route_input_hash'] else None
     if not _commit(db,row,data,state):
         totals['changed_during_refresh']+=1
         retry = True
@@ -201,12 +212,27 @@ def tick(db,cfg):
                     totals['protected']+=1
                 else:
                     try:
-                        retry |= _process(db,cfg,row,resolver,ai,routes,deadline,state,totals)
+                        row_totals = Counter()
+                        again = _process(db,cfg,row,resolver,ai,routes,deadline,state,row_totals)
+                        # A slice or rate window can end between the two directions.
+                        # Keep the first measurement. Resume this row once without
+                        # double-counting it or blocking other sites indefinitely.
+                        marker = [state['table'],row.id]
+                        if routes.limited and state.get('deferred') != marker:
+                            state['deferred'] = marker
+                            if routes.calls < cfg.ors_max_calls_per_run:
+                                state['resume_after'] = int(time.time()) + 60
+                            totals['examined'] -= 1
+                            totals['deferred'] += 1
+                            break
+                        totals.update(row_totals)
+                        retry |= again
                     except Exception as exc:
                         # Keep advancing on isolated provider/data errors.
                         totals['errors']+=1
                         retry=True
                         log.warning('Worksite refresh deferred for %s %d (%s)',row.source_id,row.id,type(exc).__name__)
+                state.pop('deferred',None)
                 state['cursor']=row.id
                 if (ai.calls and ai.calls>=cfg.gemini_max_calls_per_run) or (
                         routes.calls and routes.calls>=cfg.ors_max_calls_per_run):

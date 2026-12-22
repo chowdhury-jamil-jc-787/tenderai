@@ -9573,7 +9573,7 @@
     "/api/tenders/all": {
       "get": {
         "summary": "List tenders with CBD driving distances",
-        "description": "Uses numeric cursors. The route starts at cbd_name (cbd_latitude, cbd_longitude) and ends at the verified worksite (latitude, longitude). Check location_precision for locality-level results. Use distance_from_cbd_km for driving kilometres and driving_duration_minutes for travel time. Manual distances take priority. Missing routes return null with a route_status. distance_km and office_distance_km measure straight-line distance from the office. OpenRouteService may be called for distinct journeys on the selected page. A page may be shorter than limit when the route call budget is reached. Follow has_more and next_cursor with the same filters. Totals appear on the first page. Set summary_only=true to get counts without route calls. User tokens include team edits. Integration keys see source records only.",
+        "description": "Uses numeric cursors. The outbound route starts at cbd_name (cbd_latitude, cbd_longitude) and ends at the verified worksite (latitude, longitude). Check location_precision for locality-level results. Use distance_from_cbd_km for driving kilometres and driving_duration_minutes for travel time. The reverse trip is calculated separately. Use route_to_cbd_label, distance_to_cbd_km, driving_duration_to_cbd_minutes and route_to_cbd_status for worksite to CBD. Manual distances take priority. Missing routes return null with a route_status. distance_km and office_distance_km measure straight-line distance from the office. OpenRouteService may be called for distinct journeys on the selected page. A page may be shorter than limit when the route call budget is reached. Follow has_more and next_cursor with the same filters. Totals appear on the first page. Set summary_only=true to get counts without route calls. User tokens include team edits. Integration keys see source records only.",
         "tags": [
           "Tenders"
         ],
@@ -9811,6 +9811,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": 12.345,
                           "driving_duration_minutes": 15.5,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": "Darwin CBD → Darwin NT 0800",
+                          "route_to_cbd_label": "Darwin NT 0800 → Darwin CBD",
+                          "route_to_cbd_from": "Darwin NT 0800",
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": 13.02,
+                          "driving_duration_to_cbd_minutes": 17.2,
+                          "route_to_cbd_status": "available",
+                          "route_to_cbd_is_locality_estimate": true,
+                          "distance_to_cbd_source": "openrouteservice",
+                          "route_to_cbd_calculated_at": "2026-12-22T06:30:03Z",
                           "distance_source": "openrouteservice",
                           "distance_type": "driving",
                           "cbd_distance_origin": "openrouteservice",
@@ -9901,6 +9912,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": 0,
                           "driving_duration_minutes": null,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": "Darwin CBD → Darwin NT 0800",
+                          "route_to_cbd_label": "Darwin NT 0800 → Darwin CBD",
+                          "route_to_cbd_from": "Darwin NT 0800",
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": null,
+                          "driving_duration_to_cbd_minutes": null,
+                          "route_to_cbd_status": "manual",
+                          "route_to_cbd_is_locality_estimate": false,
+                          "distance_to_cbd_source": null,
+                          "route_to_cbd_calculated_at": null,
                           "distance_source": "manual",
                           "distance_type": null,
                           "cbd_distance_origin": "manual",
@@ -9993,6 +10015,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": null,
                           "driving_duration_minutes": null,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": null,
+                          "route_to_cbd_label": null,
+                          "route_to_cbd_from": null,
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": null,
+                          "driving_duration_to_cbd_minutes": null,
+                          "route_to_cbd_status": "unverified_site",
+                          "route_to_cbd_is_locality_estimate": false,
+                          "distance_to_cbd_source": null,
+                          "route_to_cbd_calculated_at": null,
                           "distance_source": null,
                           "distance_type": null,
                           "cbd_distance_origin": "unknown",
@@ -10084,6 +10117,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": null,
                           "driving_duration_minutes": null,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": "Darwin CBD → Darwin NT 0800",
+                          "route_to_cbd_label": "Darwin NT 0800 → Darwin CBD",
+                          "route_to_cbd_from": "Darwin NT 0800",
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": null,
+                          "driving_duration_to_cbd_minutes": null,
+                          "route_to_cbd_status": "limited",
+                          "route_to_cbd_is_locality_estimate": false,
+                          "distance_to_cbd_source": null,
+                          "route_to_cbd_calculated_at": null,
                           "distance_source": null,
                           "distance_type": null,
                           "cbd_distance_origin": "unknown",
@@ -10175,6 +10219,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": null,
                           "driving_duration_minutes": null,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": "Darwin CBD → Darwin NT 0800",
+                          "route_to_cbd_label": "Darwin NT 0800 → Darwin CBD",
+                          "route_to_cbd_from": "Darwin NT 0800",
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": null,
+                          "driving_duration_to_cbd_minutes": null,
+                          "route_to_cbd_status": "unavailable",
+                          "route_to_cbd_is_locality_estimate": false,
+                          "distance_to_cbd_source": null,
+                          "route_to_cbd_calculated_at": null,
                           "distance_source": null,
                           "distance_type": null,
                           "cbd_distance_origin": "unknown",
@@ -10327,7 +10382,7 @@
       },
       "post": {
         "summary": "List mobile tenders with CBD driving distances",
-        "description": "Uses string cursors. The route starts at cbd_name (cbd_latitude, cbd_longitude) and ends at the verified worksite (latitude, longitude). Check location_precision for locality-level results. Use distance_from_cbd_km for driving kilometres and driving_duration_minutes for travel time. Manual distances take priority. Missing routes return null with a route_status. distance_km and office_distance_km measure straight-line distance from the office. OpenRouteService may be called for distinct journeys on the selected page. A page may be shorter than limit when the route call budget is reached. Follow has_more and next_cursor with the same filters. Totals appear on the first page. Set summary_only=true to get counts without route calls. User tokens include team edits. Integration keys see source records only.",
+        "description": "Uses string cursors. The outbound route starts at cbd_name (cbd_latitude, cbd_longitude) and ends at the verified worksite (latitude, longitude). Check location_precision for locality-level results. Use distance_from_cbd_km for driving kilometres and driving_duration_minutes for travel time. The reverse trip is calculated separately. Use route_to_cbd_label, distance_to_cbd_km, driving_duration_to_cbd_minutes and route_to_cbd_status for worksite to CBD. Manual distances take priority. Missing routes return null with a route_status. distance_km and office_distance_km measure straight-line distance from the office. OpenRouteService may be called for distinct journeys on the selected page. A page may be shorter than limit when the route call budget is reached. Follow has_more and next_cursor with the same filters. Totals appear on the first page. Set summary_only=true to get counts without route calls. User tokens include team edits. Integration keys see source records only.",
         "tags": [
           "Tenders"
         ],
@@ -10404,6 +10459,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": 12.345,
                           "driving_duration_minutes": 15.5,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": "Darwin CBD → Darwin NT 0800",
+                          "route_to_cbd_label": "Darwin NT 0800 → Darwin CBD",
+                          "route_to_cbd_from": "Darwin NT 0800",
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": 13.02,
+                          "driving_duration_to_cbd_minutes": 17.2,
+                          "route_to_cbd_status": "available",
+                          "route_to_cbd_is_locality_estimate": true,
+                          "distance_to_cbd_source": "openrouteservice",
+                          "route_to_cbd_calculated_at": "2026-12-22T06:30:03Z",
                           "distance_source": "openrouteservice",
                           "distance_type": "driving",
                           "cbd_distance_origin": "openrouteservice",
@@ -10494,6 +10560,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": 0,
                           "driving_duration_minutes": null,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": "Darwin CBD → Darwin NT 0800",
+                          "route_to_cbd_label": "Darwin NT 0800 → Darwin CBD",
+                          "route_to_cbd_from": "Darwin NT 0800",
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": null,
+                          "driving_duration_to_cbd_minutes": null,
+                          "route_to_cbd_status": "manual",
+                          "route_to_cbd_is_locality_estimate": false,
+                          "distance_to_cbd_source": null,
+                          "route_to_cbd_calculated_at": null,
                           "distance_source": "manual",
                           "distance_type": null,
                           "cbd_distance_origin": "manual",
@@ -10586,6 +10663,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": null,
                           "driving_duration_minutes": null,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": null,
+                          "route_to_cbd_label": null,
+                          "route_to_cbd_from": null,
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": null,
+                          "driving_duration_to_cbd_minutes": null,
+                          "route_to_cbd_status": "unverified_site",
+                          "route_to_cbd_is_locality_estimate": false,
+                          "distance_to_cbd_source": null,
+                          "route_to_cbd_calculated_at": null,
                           "distance_source": null,
                           "distance_type": null,
                           "cbd_distance_origin": "unknown",
@@ -10677,6 +10765,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": null,
                           "driving_duration_minutes": null,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": "Darwin CBD → Darwin NT 0800",
+                          "route_to_cbd_label": "Darwin NT 0800 → Darwin CBD",
+                          "route_to_cbd_from": "Darwin NT 0800",
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": null,
+                          "driving_duration_to_cbd_minutes": null,
+                          "route_to_cbd_status": "limited",
+                          "route_to_cbd_is_locality_estimate": false,
+                          "distance_to_cbd_source": null,
+                          "route_to_cbd_calculated_at": null,
                           "distance_source": null,
                           "distance_type": null,
                           "cbd_distance_origin": "unknown",
@@ -10768,6 +10867,17 @@
                           "cbd_longitude": 130.8456,
                           "distance_from_cbd_km": null,
                           "driving_duration_minutes": null,
+                          "state_capital": "Darwin",
+                          "route_from_cbd_label": "Darwin CBD → Darwin NT 0800",
+                          "route_to_cbd_label": "Darwin NT 0800 → Darwin CBD",
+                          "route_to_cbd_from": "Darwin NT 0800",
+                          "route_to_cbd_to": "Darwin CBD",
+                          "distance_to_cbd_km": null,
+                          "driving_duration_to_cbd_minutes": null,
+                          "route_to_cbd_status": "unavailable",
+                          "route_to_cbd_is_locality_estimate": false,
+                          "distance_to_cbd_source": null,
+                          "route_to_cbd_calculated_at": null,
                           "distance_source": null,
                           "distance_type": null,
                           "cbd_distance_origin": "unknown",
@@ -14638,6 +14748,81 @@
             "example": "gemini",
             "description": "How the site was identified. Gemini suggestions require independent verification. Other sources include government and manual."
           },
+          "state_capital": {
+            "type": "string",
+            "nullable": true,
+            "example": "Darwin",
+            "description": "Capital of the Australian worksite state or territory. The configured reference is cbd_name."
+          },
+          "route_from_cbd_label": {
+            "type": "string",
+            "nullable": true,
+            "example": "Darwin CBD → Darwin NT 0800"
+          },
+          "route_to_cbd_label": {
+            "type": "string",
+            "nullable": true,
+            "example": "Darwin NT 0800 → Darwin CBD"
+          },
+          "route_to_cbd_from": {
+            "type": "string",
+            "nullable": true,
+            "example": "Darwin NT 0800"
+          },
+          "route_to_cbd_to": {
+            "type": "string",
+            "nullable": true,
+            "example": "Darwin CBD"
+          },
+          "distance_to_cbd_km": {
+            "type": "number",
+            "format": "double",
+            "nullable": true,
+            "minimum": 0,
+            "example": 13.02,
+            "description": "Independent road distance from the verified worksite to the CBD."
+          },
+          "driving_duration_to_cbd_minutes": {
+            "type": "number",
+            "format": "double",
+            "nullable": true,
+            "minimum": 0,
+            "example": 17.2,
+            "description": "Estimated worksite-to-CBD driving minutes without live traffic."
+          },
+          "route_to_cbd_status": {
+            "type": "string",
+            "example": "available",
+            "enum": [
+              "available",
+              "unverified_site",
+              "manual",
+              "missing_cbd",
+              "disabled",
+              "limited",
+              "unavailable"
+            ],
+            "description": "Return journey only. A manual outbound distance suppresses automatic routing."
+          },
+          "route_to_cbd_is_locality_estimate": {
+            "type": "boolean",
+            "description": "The return starts at a representative point."
+          },
+          "distance_to_cbd_source": {
+            "type": "string",
+            "nullable": true,
+            "enum": [
+              "openrouteservice",
+              null
+            ],
+            "example": "openrouteservice"
+          },
+          "route_to_cbd_calculated_at": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "UTC time of the return route measurement."
+          },
           "driving_duration_minutes": {
             "type": "number",
             "format": "double",
@@ -15509,6 +15694,81 @@
                 "example": "gemini",
                 "description": "How the site was identified. Gemini suggestions require independent verification. Other sources include government and manual."
               },
+              "state_capital": {
+                "type": "string",
+                "nullable": true,
+                "example": "Darwin",
+                "description": "Capital of the Australian worksite state or territory. The configured reference is cbd_name."
+              },
+              "route_from_cbd_label": {
+                "type": "string",
+                "nullable": true,
+                "example": "Darwin CBD → Darwin NT 0800"
+              },
+              "route_to_cbd_label": {
+                "type": "string",
+                "nullable": true,
+                "example": "Darwin NT 0800 → Darwin CBD"
+              },
+              "route_to_cbd_from": {
+                "type": "string",
+                "nullable": true,
+                "example": "Darwin NT 0800"
+              },
+              "route_to_cbd_to": {
+                "type": "string",
+                "nullable": true,
+                "example": "Darwin CBD"
+              },
+              "distance_to_cbd_km": {
+                "type": "number",
+                "format": "double",
+                "nullable": true,
+                "minimum": 0,
+                "example": 13.02,
+                "description": "Independent road distance from the verified worksite to the CBD."
+              },
+              "driving_duration_to_cbd_minutes": {
+                "type": "number",
+                "format": "double",
+                "nullable": true,
+                "minimum": 0,
+                "example": 17.2,
+                "description": "Estimated worksite-to-CBD driving minutes without live traffic."
+              },
+              "route_to_cbd_status": {
+                "type": "string",
+                "example": "available",
+                "enum": [
+                  "available",
+                  "unverified_site",
+                  "manual",
+                  "missing_cbd",
+                  "disabled",
+                  "limited",
+                  "unavailable"
+                ],
+                "description": "Return journey only. A manual outbound distance suppresses automatic routing."
+              },
+              "route_to_cbd_is_locality_estimate": {
+                "type": "boolean",
+                "description": "The return starts at a representative point."
+              },
+              "distance_to_cbd_source": {
+                "type": "string",
+                "nullable": true,
+                "enum": [
+                  "openrouteservice",
+                  null
+                ],
+                "example": "openrouteservice"
+              },
+              "route_to_cbd_calculated_at": {
+                "type": "string",
+                "format": "date-time",
+                "nullable": true,
+                "description": "UTC time of the return route measurement."
+              },
               "cbd_name": {
                 "type": "string",
                 "nullable": true,
@@ -15595,6 +15855,15 @@
                 "minimum": 0,
                 "description": "Separate straight-line distance from the office, used for geographic filtering."
               },
+              "location_issue": {
+                "type": "string",
+                "nullable": true,
+                "description": "Reason no single verified worksite is available."
+              },
+              "route_is_locality_estimate": {
+                "type": "boolean",
+                "description": "Road route to a representative locality point."
+              },
               "route_status": {
                 "type": "string",
                 "enum": [
@@ -15616,6 +15885,17 @@
               "suburb",
               "postcode",
               "location_source",
+              "state_capital",
+              "route_from_cbd_label",
+              "route_to_cbd_label",
+              "route_to_cbd_from",
+              "route_to_cbd_to",
+              "distance_to_cbd_km",
+              "driving_duration_to_cbd_minutes",
+              "route_to_cbd_status",
+              "route_to_cbd_is_locality_estimate",
+              "distance_to_cbd_source",
+              "route_to_cbd_calculated_at",
               "cbd_name",
               "cbd_latitude",
               "cbd_longitude",

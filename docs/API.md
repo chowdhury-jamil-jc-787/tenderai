@@ -16,8 +16,14 @@ The response includes the following fields for each item in `results`.
 |---|---|
 | `state`, `location`, `suburb`, `postcode` | Project destination |
 | `latitude`, `longitude`, `location_verified`, `location_precision`, `location_source` | Site point and quality of evidence |
-| `cbd_name`, `cbd_latitude`, `cbd_longitude` | Departure point for the state or territory |
-| `distance_from_cbd_km`, `driving_duration_minutes` | Road distance and estimated travel time, with no live traffic |
+| `state_capital` | Capital city for the worksite state or territory |
+| `cbd_name`, `cbd_latitude`, `cbd_longitude` | Configured CBD reference used in both directions |
+| `route_from_cbd_label`, `route_to_cbd_label` | Outbound and return endpoint labels |
+| `route_to_cbd_from`, `route_to_cbd_to` | Actual worksite and CBD names in return travel order |
+| `distance_to_cbd_km`, `driving_duration_to_cbd_minutes` | Independent drive from the worksite to the CBD |
+| `route_to_cbd_status`, `distance_to_cbd_source`, `route_to_cbd_calculated_at` | Return status, provider and UTC time |
+| `route_to_cbd_is_locality_estimate` | The return starts at a representative locality or named place |
+| `distance_from_cbd_km`, `driving_duration_minutes` | CBD to worksite road distance and estimated travel time without live traffic |
 | `distance_source`, `distance_type`, `route_calculated_at`, `route_attribution` | Origin of the measurement, travel type, UTC timestamp and display credit |
 | `office_distance_km`, `distance_km` | Separate office radius measurement |
 
@@ -28,7 +34,10 @@ return null driving metrics. Check the site for `unverified_site`, check the
 origin for `missing_cbd`, and check configuration for `disabled`.
 For `limited`, wait for the cooldown or usage window to clear. For
 `unavailable`, the service could not supply a route within the request budget.
-Never replace null with zero or office distance.
+Check `route_to_cbd_status` independently. Only `available` supplies measured return metrics.
+A manual outbound value suppresses automatic routing in both directions.
+An endpoint label describes the requested journey even if ORS cannot find a road.
+Never replace null with zero, the opposite direction or the office distance.
 
 Use `summary_only=true` for counts without directions lookups. Continue with
 `next_cursor` while `has_more` is true. GET takes numeric cursors and POST

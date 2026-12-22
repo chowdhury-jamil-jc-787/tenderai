@@ -87,7 +87,7 @@ def test_full_refresh_new_and_existing(db,live,monkeypatch):
         before=[(r.id,r.last_seen_run_id,r.last_seen_at,r.first_seen_at) for r in s.scalars(select(Tender).order_by(Tender.id))]
     assert worker.tick(db,live)['examined']==2
     complete(db,live)
-    assert len(calls)==2
+    assert len(calls)==4
     assert calls[0]['coordinates']==[[144.9631,-37.8136],[145.06,-37.87]]
     with db.transaction() as s:
         data=list(s.scalars(select(Tender).order_by(Tender.id)))
@@ -106,10 +106,10 @@ def test_full_refresh_new_and_existing(db,live,monkeypatch):
         first=next(x for x in r.json['results'] if x['external_id']=='first')
         assert first['state']=='VIC' and first['distance_from_cbd_km']==23.99
         assert first['route_is_locality_estimate'] and first['route_status']=='available'
-    assert len(calls)==2
+    assert len(calls)==4
     collect(db,live,[rows[1],raw('fourth',state='VIC',location='Prahran VIC')])
     complete(db,live)
-    assert len(calls)==3
+    assert len(calls)==6
     with db.transaction() as s:
         r=s.scalar(select(Tender).where(Tender.external_id=='fourth'))
         assert r.distance_source=='openrouteservice' and r.location_verified
@@ -141,7 +141,8 @@ def test_nt_mirror_and_import(db,live,monkeypatch):
         for model in (NTTender,Tender):
             row=s.scalar(select(model))
             assert row.state=='NT' and row.distance_from_cbd_km==23.99
-    assert len(calls)==1
+            assert row.distance_to_cbd_km==23.99
+    assert len(calls)==2
 
 
 def test_busy_and_race(db,live,monkeypatch):

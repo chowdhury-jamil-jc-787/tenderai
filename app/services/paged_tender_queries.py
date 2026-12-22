@@ -251,7 +251,7 @@ def _output(row, op, canonical_id, last_success, starred, team, personal, cfg, c
 def _route_page(candidates, limit, cfg, config):
     """Keep deferred journeys reachable via the existing GET or POST cursor."""
     page = candidates[:limit]
-    if not cfg.ors_ready or len(page) <= cfg.ors_max_calls_per_run:
+    if not cfg.ors_ready or 2 * len(page) <= cfg.ors_max_calls_per_run:
         return page
 
     # route_key is local. Only distinct eligible journeys use the call budget.
@@ -259,14 +259,16 @@ def _route_page(candidates, limit, cfg, config):
     seen = set()
     with ORSRoutesService(cfg, cbd_refs=config['cbd']) as routes:
         for index, (_, _, item) in enumerate(page):
-            if item.get('distance_from_cbd_km') is not None:
-                continue
-            key = routes.route_key(item)
-            if key is None or key in seen:
-                continue
-            if len(seen) >= cfg.ors_max_calls_per_run:
+            keys = set()
+            if item.get('distance_from_cbd_km') is None:
+                keys.add(routes.route_key(item))
+            if item.get('route_to_cbd_status') == 'unavailable':
+                keys.add(routes.route_key(item, to_cbd=True))
+            keys.discard(None)
+            # Always allow one eligible journey pair, even under a one-call cap.
+            if seen and keys - seen and len(seen | keys) > cfg.ors_max_calls_per_run:
                 return page[:index]
-            seen.add(key)
+            seen.update(keys)
     return page
 
 
