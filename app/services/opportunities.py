@@ -18,7 +18,7 @@ from app.models_v2 import Opportunity, AppSetting, Favourite, User, TenderRevisi
 from app.errors import NotFound, BusyError
 from app.normalization import STATES, iso, digest, valid_url
 from app.services import accounts, queries as q
-from app.services.ors_routes import ORSRoutesService, api_fields
+from app.services.ors_routes import ORSRoutesService, api_fields, stored_route
 
 # Configurable approximate civic reference points, not authoritative CBD boundaries.
 CBD = {
@@ -207,8 +207,9 @@ def add_driving_routes(items, cfg, config, *, db, deadline=None):
         return items
     if deadline is None:
         deadline = monotonic() + max(2, cfg.ors_timeout_seconds)
+    pending = [item for item in items if item.get('distance_from_cbd_km') is None]
     with ORSRoutesService(cfg, cbd_refs=config['cbd'], db=db) as routes:
-        for item, route in zip(items, routes.compute_many(items, deadline=deadline)):
+        for item, route in zip(pending, routes.compute_many(pending, deadline=deadline)):
             _set_route(item, route)
             if route is None and routes.limited and routes.route_key(item) in routes.limited:
                 item['route_status'] = 'limited'
@@ -222,7 +223,7 @@ def _distance_page(db, candidates, cfg, config, limit, maximum, include_unknown)
     seen = {}
     with ORSRoutesService(cfg, cbd_refs=config['cbd'], db=db) as routes:
         for index, (item, _, _) in enumerate(candidates):
-            key = routes.route_key(item) if cfg.ors_ready else None
+            key = routes.route_key(item) if cfg.ors_ready and item.get('distance_from_cbd_km') is None else None
             if key is not None:
                 if key not in seen:
                     if seen and (routes.calls >= cfg.ors_max_calls_per_run
@@ -262,6 +263,11 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
     values['submission_notes'] = ov.get('submission_notes')
     values['outcome'] = ov.get('outcome', 'Pending' if op and op.workflow == 'submitted' else None)
     _site_fields(t, ov, config, values)
+    if (values['location_verified'] and values['distance_from_cbd_km'] is None
+            and not (_SITE_FIELDS | _ORIGIN_FIELDS | {'distance_from_cbd_km'}).intersection(ov)):
+        saved = stored_route(t, cfg, config['cbd'], at)
+        if saved:
+            _set_route(values, saved)
     workflow = op.workflow if op else 'opening'
     seconds = int((deadline - at).total_seconds()) if deadline else None
     values.update(id=t.id, source_id=t.source_id, external_id=t.external_id,

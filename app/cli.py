@@ -480,7 +480,7 @@ def main():
             poll=60 if local else min(base_cfg.poll_seconds,10)
             log.info('%s started; poll=%ds. Ctrl+C stops it.',
                      'Windows browser-only scheduler' if local else 'Main scheduler', poll)
-            next_cleanup=next_retention=next_inbox=0
+            next_cleanup=next_retention=next_inbox=next_sites=0
             while True:
                 try:
                     cfg=settings_service.effective_config(db,base_cfg)
@@ -520,6 +520,15 @@ def main():
                             poll_inbox(db, cfg)
                         except Exception as exc:
                             log.error('Import inbox unavailable (%s)', safe_error(exc))
+                    if not local and time.monotonic() >= next_sites:
+                        try:
+                            from app.services.route_worker import tick
+                            progress = tick(db,cfg)
+                            next_sites = time.monotonic() + (10 if progress else 60)
+                        except Exception as exc:
+                            next_sites = time.monotonic()+60
+                            log.error('Site refresh deferred (%s)', type(exc).__name__)
+                        settings_service.heartbeat(db,'idle')
                     if not local and time.monotonic() >= next_retention:
                         next_retention=time.monotonic()+60
                         report=lifecycle.daily_cleanup(db,cfg)

@@ -140,11 +140,15 @@ def worker_status(db, cfg):
         row = s.get(WorkerState, 'scheduler')
         if row is None or row.state == 'not_started':
             return {'state': 'not_started', 'healthy': False, 'heartbeat_at': None}
+        from app.services.route_worker import KEY
+        state = s.get(AppSetting, KEY)
+        progress = {k:v for k,v in (state.value if state else {}).items()
+                    if k in ('active','started_at','finished_at','totals')}
         age = max(0, (now() - row.heartbeat_at).total_seconds())
         threshold = cfg.lease_seconds if row.state == 'collecting' else max(60, cfg.poll_seconds * 3)
         return {'state': row.state, 'healthy': row.state in ('idle', 'collecting') and age < threshold,
                 'heartbeat_at': iso(row.heartbeat_at), 'age_seconds': int(age),
-                'source_id': row.source_id, 'last_error': row.error}
+                'source_id': row.source_id, 'last_error': row.error, 'site_refresh': progress}
 
 
 def cleanup_history(db):

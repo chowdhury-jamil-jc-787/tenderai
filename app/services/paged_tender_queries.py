@@ -232,6 +232,17 @@ def _output(row, op, canonical_id, last_success, starred, team, personal, cfg, c
     if op and opportunities._SITE_FIELDS.intersection(op.overrides or {}):
         data.update(distance_km=None, distance_min_km=None, distance_max_km=None,
                     office_distance_km=None)
+    issue = (row.location_details or {}).get('reason') if isinstance(row.location_details,dict) else None
+    data['location_issue'] = None
+    if not data.get('location_verified'):
+        if op and opportunities._SITE_FIELDS.intersection(op.overrides or {}):
+            data['location_issue'] = 'manual_location_pending'
+        elif issue in ('site_unconfirmed','project_location_not_found','multiple_or_conflicting_sites',
+                      'location_not_matched_exactly','named_place_not_matched','named_place_state_unverified',
+                      'location_enrichment_pending','manual_location_pending','locality_ambiguous','outside_australia'):
+            data['location_issue'] = issue
+        else:
+            data['location_issue'] = 'site_unconfirmed'
     if not data['description']:
         data['description'] = None
     return data
@@ -248,6 +259,8 @@ def _route_page(candidates, limit, cfg, config):
     seen = set()
     with ORSRoutesService(cfg, cbd_refs=config['cbd']) as routes:
         for index, (_, _, item) in enumerate(page):
+            if item.get('distance_from_cbd_km') is not None:
+                continue
             key = routes.route_key(item)
             if key is None or key in seen:
                 continue
@@ -441,6 +454,8 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
         opportunities.add_driving_routes(items, cfg, config, db=db)
     for item in items:
         item['route_status'] = _route_status(item, cfg)
+        item['route_is_locality_estimate'] = bool(
+            item['route_status'] == 'available' and item.get('location_precision') == 'gazetteer_locality')
     cursor = None
     if more:
         cursor = page[-1][1] if legacy else f'{page[-1][0].isoformat()}|{page[-1][1]}'

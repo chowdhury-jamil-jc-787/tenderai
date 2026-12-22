@@ -702,6 +702,10 @@ class LocationResolver:
         state = state_code(record.get('state'))
         if state and state not in STATE_CODES.values():
             return {'verified': False, 'reason': 'state_not_allowed'}
+        from app.services.au_sites import detect
+        result = detect(self, record)
+        if result is not None:
+            return result
         location = plain_text(record.get('location')).strip(' ,.;')
         if MULTIPLE.search(location) or NON_SITE.search(location):
             return {'verified': False, 'reason': 'site_unconfirmed'}

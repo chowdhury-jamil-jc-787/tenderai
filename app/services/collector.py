@@ -207,6 +207,8 @@ def _with_location(record, match, reason):
                       'distance_type', 'cbd_name'):
             match.pop(field, None)
         site = verified_site_fields(match) if verified else None
+        if not verified and match.get('state') and match.get('location_source') in ('source','government'):
+            data['location_source'] = match['location_source']
         if site:
             for field in ('suburb', 'postcode', 'location_source', 'location_input_hash'):
                 data[field] = site[field]
@@ -310,7 +312,7 @@ def _route_origin(db):
 def _site_key(source, cfg, record):
     # Invalidate old straight-line entries and distinguish different input and
     # model versions. Never include API credentials in cache keys.
-    return digest(['worksite-v4', geo_cache.key_for(source, cfg, record),
+    return digest(['worksite-v5', geo_cache.key_for(source, cfg, record),
                    record.get('country'), record.get('organisation'),
                    cfg.gemini_model if cfg.gemini_location_ready else None])
 
@@ -442,7 +444,8 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
                     # Retry transient failures and unprocessed items. Never let
                     # exhausted Gemini quota turn into a cached negative decision.
                     if match.get('retry_location'):
-                        match = None
+                        if not match.get('state'):
+                            match = None
                     elif match.get('verified') or gemini is None:
                         cache_updates[input_key] = match
                     else:

@@ -1,0 +1,217 @@
+"""Bounded catch-up of existing opportunities, independent of feed scheduling.
+
+Only the main collection worker runs this pass. Source IDs, feed membership,
+last-seen times, release dates, raw notices, user fields and favourites stay intact.
+Network requests run between database transactions. A DB lease coordinates workers.
+"""
+from collections import Counter
+from dataclasses import replace
+import logging
+import time
+from uuid import uuid4
+
+from sqlalchemy import select, func
+from app.models import Tender, NTTender, SourceState, now
+from app.models_v2 import AppSetting, Opportunity
+from app.normalization import digest, iso
+from app.services import collector, geo_cache, ingest
+from app.services.location import LocationResolver
+from app.services.gemini_location import GeminiLocationService
+from app.services.ors_routes import ORSRoutesService, stored_route
+
+log = logging.getLogger(__name__)
+KEY = 'worksite_maintenance_v1'
+MODELS = (NTTender, Tender)
+PROTECTED = collector._SITE_EDITS | {'distance_from_cbd_km','cbd_name','cbd_latitude','cbd_longitude'}
+FIELDS = set(ingest.GEO_FIELDS) | {'match_status','match_reason'}
+
+
+def _lock(s):
+    return s.scalar(select(AppSetting).where(AppSetting.key == KEY).with_for_update())
+
+
+def _claim(db, cfg, refs):
+    stamp = int(time.time())
+    with db.transaction() as s:
+        if s.get_bind().dialect.name == 'sqlite':
+            s.connection().exec_driver_sql('BEGIN IMMEDIATE')
+        row = _lock(s)
+        if row is None:
+            row = AppSetting(key=KEY,value={})
+            s.add(row)
+        state = dict(row.value)
+        if state.get('until',0)>stamp:
+            return None
+        if not state.get('active'):
+            # A new successful source run, import, filter or CBD edit triggers
+            # another pass even when the daily collection gate is closed.
+            runs = sorted((sid, run) for sid,run in s.execute(
+                select(SourceState.id,SourceState.last_success_run_id)))
+            version = digest([runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
+                              cfg.country,cfg.statuses,cfg.electrical_only,cfg.gemini_model,
+                              cfg.gemini_location_ready,cfg.ors_ready,cfg.base_latitude,cfg.base_longitude])
+            if state.get('version') == version and state.get('next',0)>stamp:
+                return None
+            state = dict(version=version, started_at=iso(now()), active=True, table=0,
+                         cursor=0, totals={}, limits=[s.scalar(select(func.max(m.id))) or 0 for m in MODELS])
+        state.update(token=uuid4().hex,until=stamp+max(180,cfg.lease_seconds))
+        row.value = state
+        return state
+
+
+def _finish(db, state, totals, retry):
+    with db.transaction() as s:
+        row = _lock(s)
+        if not row or row.value.get('token')!=state['token']:
+            return
+        accumulated = Counter(state['totals'])
+        accumulated.update(totals)
+        state.update(totals=dict(accumulated),token=None,until=0,
+                     active=state['table']<len(MODELS), retry=retry or state.get('retry',False))
+        if not state['active']:
+            state.update(finished_at=iso(now()),next=int(time.time())+(3600 if state['retry'] else 86400))
+            log.info('Worksite refresh completed: %s',dict(accumulated))
+        row.value=dict(state)
+
+
+def _guard(s, row, lock=False):
+    if (row.source_id=='manual' or row.location_source=='manual' or row.distance_source=='manual'
+            or (row.location_details or {}).get('manual')):
+        return True
+    shared_id = row.id
+    if isinstance(row, NTTender):
+        peer = s.scalar(select(Tender).where(Tender.source_id=='nt_tenders',
+                                             Tender.identity_key==row.identity_key))
+        if peer is None:
+            return False
+        if (peer.location_source=='manual' or peer.distance_source=='manual'
+                or (peer.location_details or {}).get('manual')):
+            return True
+        shared_id = peer.id
+    stmt = select(Opportunity.overrides).where(Opportunity.tender_id==shared_id)
+    return bool(PROTECTED.intersection(s.scalar(stmt.with_for_update() if lock else stmt) or {}))
+
+
+def _token(row):
+    return (row.identity_key,row.content_hash,row.updated_at,row.last_seen_run_id,
+            row.state,row.latitude,row.longitude,row.route_input_hash,row.route_calculated_at)
+
+
+def _commit(db, row, data, state):
+    with db.transaction() as s:
+        lease = _lock(s)
+        if not lease or lease.value.get('token')!=state['token'] or lease.value['until']<=time.time():
+            return False
+        current = s.get(type(row),row.id,with_for_update=True)
+        if current is None or _token(current)!=_token(row) or _guard(s,current,True):
+            return False
+        changed = {k for k in FIELDS if data.get(k)!=getattr(current,k)}
+        if changed:
+            before = ingest.snapshot(current)
+            for key in changed:
+                setattr(current,key,data.get(key))
+            current.content_hash = ingest.source_hash(data)
+            current.updated_at = now()
+            ingest.record_revision(s,current,before,kind='site_refresh')
+        return True
+
+
+def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
+    data = {c.name:getattr(row,c.name) for c in row.__table__.columns}
+    source = cfg.sources.get(row.source_id)
+    retry = False
+    if not row.location_verified and source and cfg.geo_checks_per_run:
+        key = collector._site_key(source,cfg,data)
+        cached = geo_cache.load(db,[key]).get(key)
+        if cached and cached.get('verified') and not cached.get('manual'):
+            hit = cached
+        else:
+            # Only public notice fields can enter the resolver. A previous
+            # negative lookup does not block improved deterministic rules.
+            public = {k:data.get(k) for k in ('source_id','state','country','title','description',
+                                               'organisation','location','reference_no')}
+            ai_key = gemini.cache_key(public) if cfg.gemini_location_ready else None
+            if ai_key:
+                gemini._cache.update(geo_cache.load(db,[ai_key]))
+            failures = gemini.failures
+            hit = resolver.resolve(public)
+            retry = bool(hit.get('retry_location') or gemini.failures>failures)
+            if ai_key and ai_key in gemini.cache_updates:
+                geo_cache.save(db,{ai_key:gemini.cache_updates[ai_key]})
+        if hit and not hit.get('manual'):
+            hit = dict(hit,input_key=key)
+            if hit.get('verified') and not (cached or {}).get('verified'):
+                geo_cache.save(db,{key:hit})
+            if hit.get('verified') or not retry or hit.get('state'):
+                data = collector._with_location(data,hit,None)
+    ingest._reclassify(data,cfg,now())
+    if data.get('location_verified'):
+        totals['verified']+=1
+    if data.get('state'):
+        totals['with_state']+=1
+    if cfg.ors_ready:
+        route = stored_route(data,cfg,routes.cbd_refs,now())
+        key = routes.route_key(data)
+        if key and not route and cfg.ors_cache_seconds:
+            route = routes.compute(data,deadline=deadline)
+            if not route:
+                totals['unavailable']+=1
+                retry |= bool(routes.limited or routes.failures or routes.skipped)
+        if route:
+            data.update(route)
+            totals['routed']+=1
+        elif key != data.get('route_input_hash') or not key or not cfg.ors_cache_seconds:
+            data.update(dict.fromkeys(ingest._ROUTE_RESULTS))
+        data['route_input_hash'] = key
+        data['cbd_name'] = routes.cbd_refs[data['state']]['name'].strip() if key else None
+    if not _commit(db,row,data,state):
+        totals['changed_during_refresh']+=1
+        retry = True
+    return retry
+
+
+def tick(db,cfg):
+    """Process a short slice and checkpoint. Never run in a web request or init."""
+    refs=collector._route_origin(db)
+    state=_claim(db,cfg,refs)
+    if not state:
+        return None
+    totals=Counter()
+    retry=False
+    seconds=min(25,cfg.fetch_budget)
+    deadline=time.monotonic()+seconds
+    limit=min(8,cfg.geo_checks_per_run or 8,cfg.batch_size)
+    local=replace(cfg,fetch_budget=seconds,radius_km=0,
+                  gemini_location_enabled=bool(cfg.gemini_location_ready and cfg.geo_checks_per_run))
+    try:
+        with GeminiLocationService(local) as ai, LocationResolver(local,gemini=ai,deadline=deadline) as resolver, \
+                ORSRoutesService(cfg,cbd_refs=refs,db=db) as routes:
+            while (state['table']<len(MODELS) and totals['examined']<limit
+                   and time.monotonic()<deadline-2):
+                model=MODELS[state['table']]
+                with db.transaction() as s:
+                    row=s.scalar(select(model).where(model.id>state['cursor'],
+                                 model.id<=state['limits'][state['table']]).order_by(model.id).limit(1))
+                    if row is None:
+                        state.update(table=state['table']+1,cursor=0)
+                        continue
+                    protected=_guard(s,row)
+                totals['examined']+=1
+                if protected:
+                    totals['protected']+=1
+                else:
+                    try:
+                        retry |= _process(db,cfg,row,resolver,ai,routes,deadline,state,totals)
+                    except Exception as exc:
+                        # Keep advancing on isolated provider/data errors.
+                        totals['errors']+=1
+                        retry=True
+                        log.warning('Worksite refresh deferred for %s %d (%s)',row.source_id,row.id,type(exc).__name__)
+                state['cursor']=row.id
+                if (ai.calls and ai.calls>=cfg.gemini_max_calls_per_run) or (
+                        routes.calls and routes.calls>=cfg.ors_max_calls_per_run):
+                    break
+            totals.update(gemini_calls=ai.calls,ors_calls=routes.calls)
+    finally:
+        _finish(db,state,totals,retry)
+    return dict(totals)

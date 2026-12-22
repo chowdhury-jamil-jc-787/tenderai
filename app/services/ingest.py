@@ -1,4 +1,4 @@
-"""Persist source records and worksite evidence without storing live provider routes."""
+"""Persist source evidence, retaining valid worker routes for unchanged endpoints."""
 import logging
 
 from sqlalchemy import select
@@ -146,11 +146,25 @@ def _prepare_site(data, prev, cfg, now, source_id):
     # Never import a road result from feed data, a calculated office distance
     # or a live provider response. User edits in Opportunity.overrides are separate.
     data.update(dict.fromkeys(_ROUTE_RESULTS))
+    if (single and prev is not None and prev.distance_source == 'openrouteservice'
+            and data['route_input_hash'] and data['route_input_hash'] == prev.route_input_hash
+            and data['cbd_name'] == prev.cbd_name
+            and all(getattr(prev, f) == data.get(f) for f in ('state', 'latitude', 'longitude'))):
+        for field in _ROUTE_RESULTS:
+            data[field] = getattr(prev,field)
     if (single and prev is not None and prev.distance_source == 'manual'
             and all(getattr(prev, f) == data.get(f) for f in ('state', 'latitude', 'longitude'))
             and (not data['route_input_hash'] or data['route_input_hash'] == prev.route_input_hash)):
         for field in _ROUTE_RESULTS + _ROUTE_INPUTS:
             data[field] = getattr(prev, field)
+
+
+def source_hash(data):
+    # Updating a drive time alone must not create a source revision on replay.
+    auto = data.get('distance_source') == 'openrouteservice'
+    return digest({k: None if auto and k in _ROUTE_RESULTS else v for k,v in data.items()
+                   if k not in {'id','content_hash','raw_payload','source_id','first_seen_at',
+                                'last_seen_at','updated_at','last_seen_run_id'}})
 
 
 def persist(s, cfg, source_id, run_id, records, now, *, target=None):
@@ -175,8 +189,7 @@ def persist(s, cfg, source_id, run_id, records, now, *, target=None):
                 continue
             _prepare_site(data, prev, cfg, now, source_id)
             # Use the same normalized content on insert and replay.
-            data['content_hash'] = digest({k: v for k, v in data.items()
-                                           if k not in {'content_hash', 'raw_payload'}})
+            data['content_hash'] = source_hash(data)
             if prev is not None:
                 # Check migrated or manually modified columns even on a hash hit.
                 if (prev.content_hash != data['content_hash']

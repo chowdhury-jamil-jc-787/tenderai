@@ -274,7 +274,7 @@ for estimating. For a custom CBD, supply its name and coordinates together.
 | ORS_MAX_CALLS_PER_MINUTE | 35 | Shared rolling 60-second limit |
 | ORS_MAX_CALLS_PER_DAY | 1800 | Shared rolling 24-hour limit |
 | ORS_TIMEOUT_SECONDS | 10 | Route request timeout and page time budget in seconds |
-| ORS_CACHE_SECONDS | 3600 | In-memory reuse of successful routes per worker, zero disables reuse |
+| ORS_CACHE_SECONDS | 3600 | Reuse period for stored and in-memory results, zero disables reuse |
 
 These are application limits. They cannot account for another deployment using
 the same key. Workers sharing a database reserve attempts in the settings table.
@@ -285,8 +285,25 @@ For manual distances, including zero, the response identifies the source as
 `manual` and omits travel time. Unresolved, ambiguous or unavailable routes
 return null metrics. The Silverwater office radius remains a separate
 straight-line measurement. ORS receives coordinates in origin-to-site order.
-The database stores site evidence and manual overrides. Automatic route metrics
-are returned on demand and may expire from memory.
+The main worker scans existing tenders after deployment and checks for new
+collections, imports and policy changes. The pass runs in short batches and
+resumes after restart. It refreshes unchanged data daily. Temporary failures
+are retried on a later pass. It does not reset feed intervals or last-seen dates.
+An authorised GET /api/worker/status returns site_refresh progress. Totals count
+physical rows, including NT workflow mirrors.
+
+The worker saves verified project sites and ORS results in the existing columns.
+Results are reused only while the origin, site, routing options and configured
+cache lifetime still match. The API can request fresh routes on demand.
+Setting ORS_CACHE_SECONDS to zero disables worker route storage and reuse.
+Manual site and distance overrides are protected. Counts-only requests do not
+perform routing. The credentials and the configured call caps remain in force.
+
+In GET and POST /api/tenders/all, location_issue explains missing site evidence.
+A state alone does not supply a destination. route_is_locality_estimate indicates
+a drive to a representative locality, not a specific property entrance. For a
+locality only, an ORS destination snap failure can trigger one budgeted retry
+within 1 km of that locality point. No straight-line fallback is used.
 
 Display `route_attribution` alongside the automatic distance and duration.
 © openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors
@@ -396,7 +413,7 @@ Expected database:
 
 ```text
 Engine: mysql+pymysql
-Host: server-618351.ampectech.com
+Host: DB_HOST from the active environment
 Database: DB_NAME from the active environment
 ```
 

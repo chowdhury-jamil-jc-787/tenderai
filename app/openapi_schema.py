@@ -444,6 +444,8 @@ def _add_combined_tenders(spec):
         **{key: boolean() for key in (
             'is_favorite', 'team_favorite', 'personal_favorite', 'is_submitted', 'is_discarded')},
         **travel,
+        'location_issue': string(nullable=True, description='Reason no single verified worksite is available.'),
+        'route_is_locality_estimate': boolean(description='Road route to a representative locality point.'),
         'route_status': string(
             enum=['available', 'manual', 'unverified_site', 'missing_cbd', 'disabled', 'limited', 'unavailable'],
             example='available', description=(
