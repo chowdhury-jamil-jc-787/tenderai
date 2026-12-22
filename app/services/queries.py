@@ -92,7 +92,8 @@ def tender_dict(row, current, detail=False, *, at=None):
         data.update(documents=row.documents,
                     normalization=row.raw_payload.get('normalization', {}),
                     location_details=row.location_details,
-                    detail_source='public_html' if row.source_id in ('nt_tenders','vic_tenders','wa_tenders','tas_tenders') else 'structured_feed',
+                    detail_source='authorised_csv' if (row.raw_payload.get('fields') or {}).get('origin') == 'authorised_csv'
+                    else 'public_html' if row.source_id in ('nt_tenders','vic_tenders','wa_tenders','tas_tenders') else 'structured_feed',
                     detail_status='feed_only',
                     specification_documents_available=len(row.documents or []),
                     specification_documents_missing=(max(0, row.specification_document_count-len(row.documents or []))
@@ -108,14 +109,29 @@ def run_dict(row):
             'error': row.error, 'result': row.result}
 
 
-def source_dict(source, row, cfg=None):
+def source_dict(source, row, cfg=None, last_result=None):
+    from app.services.notice_import import PORTALS
+    mode = ('alias' if source.id == 'providers360' else 'authorised_csv' if source.id in PORTALS
+            else 'deferred') if source.format == 'deferred' else ('scheduled' if source.enabled else 'disabled')
+    if last_result is None and row and row.last_success_run_id:
+        from sqlalchemy.orm import object_session
+        session = object_session(row)
+        if session:
+            last_result = session.scalar(select(FetchRun.result).where(FetchRun.id == row.last_success_run_id))
+    last = last_result or {}
     return {'id': source.id, 'name': source.name, 'format': source.format,
             'enabled': source.enabled, 'website': source.website,
+            'collection_mode': mode,
+            'canonical_source_id': 'sl360' if mode == 'alias' else source.id,
+            'last_received': last.get('received'),
+            'last_non_electrical': last.get('skipped_non_electrical'),
+            'last_new': last.get('new'), 'last_updated': last.get('updated'),
+            'last_verified_locations': last.get('location_verified'),
             'daily_at': '14:00 Asia/Dhaka' if cfg and cfg.daily_collection and source.enabled else None,
             'endpoint': source.url or None, 'attribution': source.attribution or None,
             'interval_seconds': source.interval_seconds,
             'availability': ('public_html_endpoint_configured' if source.format.endswith('_html') else 'structured_endpoint_identified' if source.format != 'deferred'
-                             else 'deferred_no_verified_api'),
+                             else mode if mode in ('authorised_csv','alias') else 'deferred_no_verified_api'),
             'last_success_at': iso(row.last_success_at) if row else None,
             'last_attempt_at': iso(row.last_attempt_at) if row else None,
             'last_error': row.last_error if row else None,
@@ -130,7 +146,14 @@ def source_dict(source, row, cfg=None):
 def list_sources(db, cfg):
     with db.transaction() as s:
         states = {r.id: r for r in s.scalars(select(SourceState))}
-        return [source_dict(source, states.get(source.id), cfg) for source in cfg.sources.values()]
+        ids = [r.last_success_run_id for r in states.values() if r.last_success_run_id]
+        last = dict(s.execute(select(FetchRun.id, FetchRun.result).where(FetchRun.id.in_(ids))).all()) if ids else {}
+        output = []
+        for src in cfg.sources.values():
+            state = states.get(src.id)
+            result = last.get(state.last_success_run_id, {}) if state else None
+            output.append(source_dict(src, state, cfg, result))
+        return output
 
 
 def validate_date(value, name):

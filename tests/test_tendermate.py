@@ -369,6 +369,7 @@ def test_closing_cursor_and_filters(db,policy):
 def test_wa_html_details_cache_and_missing_dates(db,policy,monkeypatch):
     from app.http import FeedClient, Response
     from app.config import WA_URL
+    from app.adapters.wa_html import WA_HOME
     from app.adapters.wa_html import saved_details
     listing=b'''<table id="tenderSearchResultsTable"><tbody>
     <tr><td>WA Agency</td><td>Infrastructure</td>
@@ -382,6 +383,8 @@ def test_wa_html_details_cache_and_missing_dates(db,policy,monkeypatch):
     calls=[]
     def get(self,url,accept,validators=None):
         calls.append(url)
+        if url == WA_HOME:
+            return Response(f'<a href="{WA_URL}">New This Week</a>'.encode(), url)
         return Response(listing if url==WA_URL else detail,url)
     monkeypatch.setattr(FeedClient,'get',get)
     run=collector.collect(db,policy,'wa_tenders')
@@ -394,7 +397,7 @@ def test_wa_html_details_cache_and_missing_dates(db,policy,monkeypatch):
         state=s.get(SourceState,'wa_tenders')
         state.last_attempt_at=state.next_fetch_at=now()-timedelta(hours=3)
     assert collector.collect(db,policy,'wa_tenders')['result']['unchanged']==1
-    assert calls.count(WA_URL)==2 and len(calls)==3
+    assert calls.count(WA_HOME)==calls.count(WA_URL)==2 and len(calls)==5
 
 
 @pytest.mark.parametrize('state,city', [('NSW','Sydney'),('NT','Darwin'),('ACT','Canberra'),('WA','Perth'),
@@ -481,6 +484,7 @@ def wa_portal(monkeypatch):
     from types import SimpleNamespace
     from urllib.parse import parse_qs, urlsplit
     from app.config import WA_URL
+    from app.adapters.wa_html import WA_HOME
     from app.errors import FetchError
     from app.http import FeedClient, Response
 
@@ -492,6 +496,8 @@ def wa_portal(monkeypatch):
     )
 
     def get(self, url, accept, validators=None):
+        if url == WA_HOME:
+            return Response(f'<a href="{WA_URL}">New This Week</a>'.encode(), url)
         if url == WA_URL:
             return Response(portal.weekly, url)
         target = urlsplit(url)

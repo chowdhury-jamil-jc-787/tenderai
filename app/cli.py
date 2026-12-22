@@ -265,6 +265,9 @@ def parser():
     sub=p.add_subparsers(dest='command',required=True)
     for name in ['init','sync-sources','sources','fetch-all','serve','stats']:
         sub.add_parser(name)
+    imp = sub.add_parser('import-notices', help='Import authorised CSV notices from SA, SL360 or Tamworth')
+    imp.add_argument('file', type=Path)
+    imp.add_argument('--check', action='store_true', help='Validate without database writes or network calls')
     sub.add_parser('direct-status', help='Read scheduling and recent portal results without making live requests')
     route = sub.add_parser('browser-owner', help='Show or assign scheduled AusTender and Victoria collection')
     route.add_argument('owner', nargs='?', choices=OWNERS)
@@ -314,6 +317,10 @@ def main():
         cfg=settings()
         logging.basicConfig(level=cfg.log_level,format='%(asctime)s %(levelname)s %(name)s %(message)s')
         logging.getLogger('httpx').setLevel(logging.WARNING)
+        if args.command=='import-notices' and args.check:
+            from app.services.notice_import import parse_export
+            print_json({sid:len(rows) for sid, rows in parse_export(cfg, args.file).items()})
+            return 0
         if args.command=='probe':
             def capture(page,body):
                 directory=Path('probe-output')/args.source_id
@@ -337,7 +344,10 @@ def main():
         db=Database(cfg)
         if args.command not in ('init', 'sync-sources', 'schema-status'):
             cfg=settings_service.effective_config(db,cfg)
-        if args.command=='direct-status':
+        if args.command=='import-notices':
+            from app.services.notice_import import import_file
+            print_json(import_file(db, cfg, args.file))
+        elif args.command=='direct-status':
             print_json(direct_status(db, cfg))
         elif args.command=='browser-owner':
             if args.owner:
@@ -470,7 +480,7 @@ def main():
             poll=60 if local else min(base_cfg.poll_seconds,10)
             log.info('%s started; poll=%ds. Ctrl+C stops it.',
                      'Windows browser-only scheduler' if local else 'Main scheduler', poll)
-            next_cleanup=next_retention=0
+            next_cleanup=next_retention=next_inbox=0
             while True:
                 try:
                     cfg=settings_service.effective_config(db,base_cfg)
@@ -503,6 +513,13 @@ def main():
                         finally:
                             if not local:
                                 settings_service.heartbeat(db,'idle')
+                    if not local and time.monotonic() >= next_inbox:
+                        next_inbox = time.monotonic()+60
+                        try:
+                            from app.services.notice_import import poll_inbox
+                            poll_inbox(db, cfg)
+                        except Exception as exc:
+                            log.error('Import inbox unavailable (%s)', safe_error(exc))
                     if not local and time.monotonic() >= next_retention:
                         next_retention=time.monotonic()+60
                         report=lifecycle.daily_cleanup(db,cfg)

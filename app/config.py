@@ -641,6 +641,26 @@ class Settings:
                     and item.get('format') == 'deferred' and not item.get('url')):
                 item = dict(item, format='wa_html', url=WA_URL, timezone='Australia/Perth',
                             default_status='open', allowed_hosts=[WA_HOST])
+            # Upgrade only endpoint-free placeholders from the original catalogue.
+            # Never turn on an explicitly disabled adapter or override DB settings.
+            if (isinstance(item, dict) and item.get('format') == 'deferred'
+                    and not item.get('url') and item.get('enabled', False) is False
+                    and item.get('id') in ('qld_tenders', 'tas_tenders')):
+                if item['id'] == 'qld_tenders':
+                    from app.adapters import qld_json as adapter
+                    fmt, zone = 'qld_json', 'Australia/Brisbane'
+                else:
+                    from app.adapters import tas_html as adapter
+                    fmt, zone = 'tas_html', adapter.TIMEZONE
+                item = dict(item, format=fmt, enabled=True, timezone=zone,
+                            website='https://' + adapter.HOST + '/',
+                            url=adapter.SEARCH_URL, allowed_hosts=[adapter.HOST],
+                            default_status='open')
+            if isinstance(item, dict) and item.get('format') == 'deferred':
+                if item.get('id') == 'sa_tenders' and 'timezone' not in item:
+                    item = dict(item, timezone='Australia/Adelaide')
+                if item.get('id') == 'sl360' and item.get('website') == 'https://public.sl360.au/request/open':
+                    item = dict(item, website='https://public.sl360.au/request/all')
             spec = Source.parse(item)
 
             if spec.id in sources:

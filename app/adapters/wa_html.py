@@ -610,6 +610,34 @@ def _merge_details(records):
     return incomplete
 
 
+WA_HOME = 'https://' + WA_HOST + '/watenders/index.do'
+
+
+def _weekly_page(client, accept):
+    """Use the current public menu in the same cookie jar as the listing."""
+    home = client.get(WA_HOME, accept)
+    if home.url.split('?', 1)[0] != WA_HOME:
+        raise FetchError('WA landing page redirected. Previous notices retained.')
+    soup = BeautifulSoup(home.body, 'html.parser')
+    for anchor in soup.select('a[href]'):
+        try:
+            link = urljoin(WA_HOME, anchor['href'])
+            if link.partition('?')[0] != SEARCH_BASE or '#' in link:
+                continue
+            params = parse_qs(urlsplit(link).query, keep_blank_values=True,
+                              max_num_fields=2, strict_parsing=True)
+        except ValueError:
+            continue
+        if (params.get('action') != ['advanced-tender-search-new-tenders']
+                or set(params) - {'action', 'CSRFNONCE'}):
+            continue
+        if 'CSRFNONCE' in params and not re.fullmatch('[a-zA-Z0-9_-]{1,160}', params['CSRFNONCE'][0]):
+            continue
+        # No second attempt or alternate endpoint on refusal. Never save the menu URL.
+        return client.get(link, accept)
+    raise FetchError('WA New This Week link missing. Previous notices retained.')
+
+
 class WAHTMLAdapter(Adapter):
     accept = 'text/html, application/xhtml+xml'
     load_details = None
@@ -622,7 +650,7 @@ class WAHTMLAdapter(Adapter):
         result = FeedResult()
         direct = _mode() == 'auto'
         with client_factory(cfg, self.source) as client:
-            response = client.get(WA_URL, self.accept)
+            response = _weekly_page(client, self.accept)
             if response.url.split('?', 1)[0] != SEARCH_BASE:
                 raise FetchError('WA redirected away from the tender search')
             listing = BeautifulSoup(response.body, 'html.parser')
@@ -835,7 +863,7 @@ def _check_details(cfg):
           f'fetch budget {cfg.fetch_budget}s', flush=True)
     accept = WAHTMLAdapter.accept
     with FeedClient(cfg, cfg.sources['wa_tenders']) as client:
-        response = client.get(WA_URL, accept)
+        response = _weekly_page(client, accept)
         if response.url.split('?', 1)[0] != SEARCH_BASE:
             raise FetchError('WA redirected away from the tender search')
         listing = BeautifulSoup(response.body, 'html.parser')
@@ -924,7 +952,7 @@ def _check_weekly(cfg, db):
     """Check one public listing and read stored dates. No form, detail or write."""
     print(f'WA weekly preview | configured mode={_mode()} | read only', flush=True)
     with FeedClient(cfg, cfg.sources['wa_tenders']) as client:
-        response = client.get(WA_URL, WAHTMLAdapter.accept)
+        response = _weekly_page(client, WAHTMLAdapter.accept)
     if response.url.split('?', 1)[0] != SEARCH_BASE:
         raise FetchError('WA redirected away from the tender search')
     listing = BeautifulSoup(response.body, 'html.parser')
@@ -972,7 +1000,7 @@ def _check_release(cfg):
     source = cfg.sources['wa_tenders']
     accept = WAHTMLAdapter.accept
     with FeedClient(cfg, source) as client:
-        response = client.get(WA_URL, accept)
+        response = _weekly_page(client, accept)
         if response.url.split('?', 1)[0] != SEARCH_BASE:
             raise FetchError('WA redirected away from the tender search')
         listing = BeautifulSoup(response.body, 'html.parser')
