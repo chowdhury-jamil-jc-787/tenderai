@@ -310,8 +310,13 @@ def refresh_tender(id):
 @bp.patch('/tenders/<int:id>/location')
 @auth(permission='tenders.review', user_only=True)
 def location(id):
-    data=body('latitude','longitude','state','country','address','evidence',required=('latitude','longitude','state','address','evidence'))
+    data=body('latitude','longitude','state','country','address','evidence','route_via_ors',required=('latitude','longitude','state','address','evidence'))
     db,cfg=context()
+    consent=data.get('route_via_ors',False)
+    if type(consent) is not bool:
+        raise ValueError('route_via_ors must be a boolean')
+    if consent and (not cfg.enrich_after_fetch or not cfg.ors_ready):
+        raise ValueError('Enable post-fetch routing before requesting a road route')
     if cfg.base_latitude is None or cfg.base_longitude is None:
         raise ValueError('Configure verified office coordinates before manually verifying a location')
     lat=q.bounded_float(data['latitude'],'latitude',-90,90); lon=q.bounded_float(data['longitude'],'longitude',-180,180)
@@ -329,6 +334,19 @@ def location(id):
            'sites':[{'latitude':lat,'longitude':lon,'precision':'manual','location':data['address'].strip()}]}
     with db.transaction() as s:
         row=get_tender(s,id,True); before=snapshot(row)
+        if consent:
+            from app.services.route_worker import PROTECTED
+            from app.models_v2 import Opportunity
+            op=s.get(Opportunity,row.id)
+            if (row.source_id in ('manual','nt_tenders') or row.distance_source=='manual'
+                    or (op and PROTECTED.intersection(op.overrides or {}))):
+                raise ValueError('Cannot auto-route a private override, NT mirror or manual distance.')
+            match['route_via_ors']=True
+            queue=s.get(AppSetting,'confirmed_route_change',with_for_update=True)
+            if queue is None:
+                queue=AppSetting(key='confirmed_route_change')
+                s.add(queue)
+            queue.value={'revision':digest([row.id,match['verified_at']])}
         row.latitude,row.longitude,row.state,row.country,row.location=lat,lon,state,'Australia',match['location']
         row.distance_km=row.distance_min_km=row.distance_max_km=d
         row.location_verified,row.location_precision,row.location_details=True,'manual',match
@@ -340,7 +358,7 @@ def location(id):
         # Force the next feed hash comparison; manual override will be retained.
         row.content_hash=digest(['manual',row.id,match])
         record_revision(s,row,before,'manual_location',actor_id=actor())
-        a.audit(s,actor(),'tender.location_verified',tender_id=id)
+        a.audit(s,actor(),'tender.location_verified',tender_id=id,route_via_ors=consent)
     return response(result=q.tender_detail(db,id))
 
 

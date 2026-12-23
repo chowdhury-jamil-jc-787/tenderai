@@ -18,6 +18,7 @@ from app.models_v2 import AppSetting, Opportunity
 from app.normalization import digest, iso
 from app.services import collector, geo_cache, ingest, post_fetch
 from app.services.location import LocationResolver
+from app.services import area_routes
 from app.services.gemini_location import GeminiLocationService
 from app.services.ors_routes import ORSRoutesService, stored_route
 
@@ -55,7 +56,8 @@ def _claim(db, cfg, refs):
             # another pass even when the daily collection gate is closed.
             runs = sorted((sid, run) for sid,run in s.execute(
                 select(SourceState.id,SourceState.last_success_run_id)))
-            version = digest(["reviewed-localities-v1", cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
+            edits = s.get(AppSetting,'confirmed_route_change')
+            version = digest(["area-estimates-v1", edits.value if edits else None, cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
                               cfg.country,cfg.statuses,cfg.electrical_only,cfg.gemini_model,
                               cfg.gemini_location_ready,cfg.ors_ready,cfg.ors_cache_seconds,cfg.base_latitude,cfg.base_longitude])
             if state.get('version') == version and state.get('next',0)>stamp:
@@ -107,8 +109,12 @@ def _eligible(s, row, cfg):
 
 
 def _guard(s, row, lock=False):
-    if (row.source_id=='manual' or row.location_source=='manual' or row.distance_source=='manual'
-            or (row.location_details or {}).get('manual')):
+    evidence = row.location_details or {}
+    opted_in = (isinstance(row,Tender) and row.source_id!='nt_tenders' and row.location_verified
+                and row.location_precision=='manual' and row.location_source=='manual'
+                and evidence.get('manual') and evidence.get('route_via_ors') is True)
+    if (row.source_id=='manual' or row.distance_source=='manual'
+            or ((row.location_source=='manual' or evidence.get('manual')) and not opted_in)):
         return True
     shared_id = row.id
     if isinstance(row, NTTender):
@@ -138,12 +144,17 @@ def _commit(db, row, data, state):
         current = s.get(type(row),row.id,with_for_update=True)
         if current is None or _token(current)!=_token(row) or _guard(s,current,True):
             return False
-        changed = {k for k in FIELDS if data.get(k)!=getattr(current,k)}
+        fields=FIELDS
+        if current.location_source=='manual':
+            # Explicit routing permission only allows road metrics and their input keys.
+            fields=set(ingest._ROUTE_RESULTS+ingest._RETURN_RESULTS+ingest._ROUTE_INPUTS)
+        changed = {k for k in fields if data.get(k)!=getattr(current,k)}
         if changed:
             before = ingest.snapshot(current)
             for key in changed:
                 setattr(current,key,data.get(key))
-            current.content_hash = ingest.source_hash(data)
+            if current.location_source!='manual':
+                current.content_hash = ingest.source_hash(data)
             current.updated_at = now()
             ingest.record_revision(s,current,before,kind='site_refresh')
         return True
@@ -177,6 +188,11 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
                 geo_cache.save(db,{key:hit})
             if hit.get('verified') or not retry or hit.get('state'):
                 data = collector._with_location(data,hit,None)
+    if cfg.geo_checks_per_run and cfg.ors_ready:
+        fix = area_routes.repair(data,resolver)
+        if fix:
+            data = collector._with_location(data,fix,None)
+            totals['repaired_centroids']+=1
     ingest._reclassify(data,cfg,now())
     if data.get('location_verified'):
         totals['verified']+=1
@@ -184,6 +200,8 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
             totals['reviewed_localities']+=1
     if data.get('state'):
         totals['with_state']+=1
+    if cfg.ors_ready and cfg.geo_checks_per_run and cfg.enrich_after_fetch and not data.get('location_verified'):
+        retry |= area_routes.calculate(data,row.location_details or {},cfg,routes,deadline,totals,state)
     if cfg.ors_ready:
         for inbound, fingerprint, results, counted, missing in (
             (False, 'route_input_hash', ingest._ROUTE_RESULTS, 'routed', 'unavailable'),
@@ -309,6 +327,7 @@ def _tick(db,cfg):
             totals.update(routes.diagnostics)
             totals.setdefault("ors_wider_attempts", 0)
             totals.setdefault("reviewed_localities", 0)
+            totals.setdefault("area_candidates", 0)
             totals.update(gemini_calls=ai.calls,ors_calls=routes.calls,
                           gemini_cache_hits=ai.cache_hits,ors_cache_hits=routes.cache_hits,
                           gemini_failures=ai.failures,ors_failures=routes.failures)

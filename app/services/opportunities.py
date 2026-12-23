@@ -336,6 +336,9 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
         if saved:
             _set_route(values, saved)
         _set_return(values, stored_route(t, cfg, config['cbd'], at, to_cbd=True))
+    from app.services import area_routes
+    area_routes.display(t,values,cfg,config['cbd'],at,
+        bool((_SITE_FIELDS | _ORIGIN_FIELDS | {'distance_from_cbd_km','title','description','organisation'}).intersection(ov)))
     workflow = op.workflow if op else 'opening'
     seconds = int((deadline - at).total_seconds()) if deadline else None
     values.update(id=t.id, source_id=t.source_id, external_id=t.external_id,

@@ -469,6 +469,10 @@ def _add_combined_tenders(spec):
             'is_favorite', 'team_favorite', 'personal_favorite', 'is_submitted', 'is_discarded')},
         **travel,
         'location_issue': string(nullable=True, description='Reason no single verified worksite is available.'),
+        'route_note': string(nullable=True, description='Reason or scope for an incomplete road journey.'),
+        'planning_routes': array(obj(dict(origin=string(),destination=string(),estimated=boolean(),
+            basis=string(),driving_km=number(minimum=0),driving_minutes=number(minimum=0),
+            calculated_at=string(format='date-time'),attribution=string()))),
         'route_is_locality_estimate': boolean(description='Road route to a representative locality point.'),
         'route_status': string(
             enum=['available', 'manual', 'unverified_site', 'missing_cbd', 'disabled', 'limited', 'unavailable'],

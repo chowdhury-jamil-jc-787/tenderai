@@ -14004,6 +14004,11 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 1000
+          },
+          "route_via_ors": {
+            "type": "boolean",
+            "default": false,
+            "description": "Allow the worker to send this confirmed worksite point to ORS for both driving directions."
           }
         },
         "required": [
@@ -16014,6 +16019,48 @@
                 ],
                 "example": "available",
                 "description": "available means OpenRouteService returned a route. manual preserves a supplied distance. unverified_site means there is no single verified destination. missing_cbd means the origin lacks coordinates. disabled means routing is not configured or enabled. limited means a request limit or cooldown blocked routing. unavailable means no usable driving result was obtained."
+              },
+              "route_note": {
+                "type": "string",
+                "nullable": true,
+                "description": "Reason or scope for an incomplete road journey."
+              },
+              "planning_routes": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "origin": {
+                      "type": "string"
+                    },
+                    "destination": {
+                      "type": "string"
+                    },
+                    "estimated": {
+                      "type": "boolean"
+                    },
+                    "basis": {
+                      "type": "string"
+                    },
+                    "driving_km": {
+                      "type": "number",
+                      "format": "double",
+                      "minimum": 0
+                    },
+                    "driving_minutes": {
+                      "type": "number",
+                      "format": "double",
+                      "minimum": 0
+                    },
+                    "calculated_at": {
+                      "type": "string",
+                      "format": "date-time"
+                    },
+                    "attribution": {
+                      "type": "string"
+                    }
+                  }
+                }
               }
             },
             "required": [

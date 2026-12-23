@@ -76,6 +76,7 @@ def extend_spec(spec):
         'AuditPage':page_schema('AuditRecord'),
         'VerifyLocation':obj({'latitude':number(minimum=-45,maximum=-9),'longitude':number(minimum=110,maximum=155),
             'state':string(enum=STATES),'country':string(example='Australia'),'address':string(minLength=1,maxLength=512),
+            'route_via_ors':{'type':'boolean','default':False,'description':'Allow the worker to send this confirmed worksite point to ORS for both driving directions.'},
             'evidence':string(minLength=1,maxLength=1000)},('latitude','longitude','state','address','evidence')),
         'SupplementRequest':dict(supplement,required=['evidence']),
         'FilterSettings':obj(filter_props),
