@@ -54,6 +54,8 @@ def collect(adapter, cfg, capture=None):
             raise FetchError('Export ID must match the official portal reference.')
         return FeedResult(pages=1, records=rows)
     # Raw session pages, login forms and browsing data never enter captures.
+    if source.id == 'wa_tenders':
+        adapter.weekly_only = True
     return adapter.collect(cfg, client_factory=PortalBrowser)
 
 
@@ -166,6 +168,27 @@ class PortalBrowser:
         except self.error:
             raise FetchError('SA supplier session could not be established.',86400) from None
 
+    def _open_wa_week(self, url):
+        # Navigate once through the live public menu in this browser session.
+        # Never click an arbitrary URL or try another request on refusal.
+        from app.adapters.wa_html import WA_HOME, SEARCH_BASE
+        if (self.page.url.split('?',1)[0] != WA_HOME or
+                url.split('?',1)[0] != SEARCH_BASE or self.refused):
+            raise FetchError('WA weekly navigation unavailable.')
+        anchors = self.page.locator('a[href*="advanced-tender-search-new-tenders"]')
+        for i in range(min(anchors.count(), 12)):
+            node = anchors.nth(i)
+            if not node.is_visible() or node.evaluate('a => a.href') != url:
+                continue
+            if self.refused:
+                raise self.refused
+            with self.page.expect_navigation(wait_until='domcontentloaded',timeout=self.timeout()) as event:
+                node.click(timeout=self.timeout())
+            return event.value
+        # Some narrow layouts only expose a hidden menu. Use the same
+        # validated official link, only if no request was made.
+        return self.page.goto(url,wait_until='domcontentloaded',timeout=self.timeout(),referer=WA_HOME)
+
     def get(self,url,accept,validators=None):
         if not self.allowed(url):
             raise FetchError('URL outside portal origin')
@@ -177,9 +200,12 @@ class PortalBrowser:
                 raise FetchError('Portal time budget exceeded')
             time.sleep(pause)
         try:
-            from app.adapters.wa_html import WA_HOME
+            from app.adapters.wa_html import WA_HOME, SEARCH_BASE
             origin = WA_HOME if self.sid=='wa_tenders' and url!=WA_HOME else None
-            r=self.page.goto(url,wait_until='domcontentloaded',timeout=self.timeout(),referer=origin)
+            if self.sid=='wa_tenders' and url.split('?',1)[0]==SEARCH_BASE:
+                r=self._open_wa_week(url)
+            else:
+                r=self.page.goto(url,wait_until='domcontentloaded',timeout=self.timeout(),referer=origin)
             self.last_request=time.monotonic()
             if self.refused:
                 raise self.refused
@@ -194,8 +220,8 @@ class PortalBrowser:
             if not self.allowed(r.url):
                 raise FetchError('Portal redirected off site.',86400)
             if self.sid=='tenderlink_tamworth':
-                self.page.wait_for_function("""() => /following\\s+[\\d,]+\\s+tender notices?|no (?:open|current) tenders|no tenders currently|captcha|access denied|verify you are human/i.test(document.body.innerText)""",
-                                            timeout=self.timeout())
+                from app.adapters.portal_notices import wait_tamworth
+                wait_tamworth(self)
             if self.sid=='sa_tenders':
                 self.page.wait_for_function("""() => /Records\\s*:|access denied|captcha|verification code/i.test(document.body.innerText) || document.querySelector('form#supplierLoginForm')""",
                                             timeout=self.timeout())
@@ -204,7 +230,10 @@ class PortalBrowser:
             if not self.allowed(self.page.url):
                 raise FetchError('Portal redirected off site.',86400)
             # WA's client-side pager can remove most of the rows from the DOM.
-            body = r.body() if self.sid=='wa_tenders' else self.page.content().encode()
+            if self.sid=='wa_tenders' and url!=WA_HOME:
+                body = r.body()
+            else:
+                body = self.page.content().encode()
             if len(body)>self.cfg.max_bytes:
                 raise FetchError('Portal page exceeds byte limit')
             if re.search(r'captcha|access denied|verify you are human|just a moment',self.page.title(),re.I):

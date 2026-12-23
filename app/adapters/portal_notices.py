@@ -34,37 +34,82 @@ def _delay(client):
     time.sleep(wait)
 
 
+_TL_COUNT = re.compile(r'\bfollowing\s+([\d,]+)\s+tender notices?\s+(?:are|is)\s+current\b',re.I)
+_TL_EMPTY = re.compile(
+    r'currently,? there are no open tenders for Tamworth Regional Council|'
+    r'All Current Tenders.*?\b(?:no current tenders|no (?:current )?tender notices (?:are )?current|no tenders currently)',re.I)
+_TL_REF = re.compile(r'\b(TAMW-\d+)\b',re.I)
+_TL_DEADLINE = re.compile(
+    r'(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))\s*(AET|AEST|AEDT)\b',re.I)
+_TL_BLOCK = re.compile(r'captcha|verify (?:that )?you are human|access denied|request unsuccessful|just a moment',re.I)
+
+
+def wait_tamworth(browser):
+    """Wait for the last announced row as well as the heading, without reloading."""
+    end=time.monotonic()+browser.timeout()/1000
+    while True:
+        if browser.refused:
+            raise browser.refused
+        text=browser.page.evaluate("() => document.body ? document.body.innerText : ''")
+        if len(text)>browser.cfg.max_bytes:
+            raise FetchError('Tamworth listing exceeds byte limit')
+        text=' '.join(text.split())
+        if _TL_BLOCK.search(text):
+            raise FetchError('Tamworth requires browser verification.',86400)
+        count=_TL_COUNT.search(text)
+        if count:
+            expected=int(count[1].replace(',',''))
+            if expected>browser.cfg.max_records:
+                raise FetchError('Tamworth listing exceeds record limit')
+            if len(_TL_REF.findall(text))>=expected and len(_TL_DEADLINE.findall(text))>=expected:
+                return
+        elif _TL_EMPTY.search(text):
+            return
+        if time.monotonic()>=end:
+            raise FetchError('Incomplete Tamworth notice count' if count else
+                             'Tamworth listing unavailable or requires verification.',86400)
+        browser.page.wait_for_timeout(200)
+
+
 class Tamworth(Adapter):
     accept = 'text/html'
 
     def parse(self, body, base):
         if base.rstrip('/') != TL.rstrip('/'):
             raise FetchError('TenderLink redirected outside its public Tamworth listing', 86400)
-        text = ' '.join(_text(BeautifulSoup(body, 'html.parser')).split())
-        count = re.search(r'following\s+([\d,]+)\s+tender notices? (?:are|is) current', text, re.I)
+        soup=BeautifulSoup(body,'html.parser')
+        text=' '.join(_text(soup).split())
+        if _TL_BLOCK.search(text):
+            raise FetchError('Tamworth requires browser verification.',86400)
+        count=_TL_COUNT.search(text)
         if not count:
-            markup = body.encode() if isinstance(body,str) else body
-            if b'_Incapsula_Resource' in markup or b'captcha' in markup.lower():
-                raise FetchError('Tamworth requires browser verification. Use an authorised Tamworth listing export.',86400)
-            if re.search(r'currently,? there are no open tenders for Tamworth Regional Council',text,re.I):
+            if _TL_EMPTY.search(text) and not _TL_REF.search(text):
                 return [], None
-            if re.search(r'All Current Tenders.*?\b(?:no current tenders|no (?:current )?tender notices (?:are )?current|no tenders currently)', text, re.I):
-                return [], None
-            raise FetchError('TenderLink public listing unavailable or changed. Check portal access or use an authorised export.', 86400)
-        expected = int(count[1].replace(',', ''))
-        parts = re.split(r'\b(TAMW-\d+)\b', text, flags=re.I)
-        records = {}
+            if soup.select_one('[src*="_Incapsula_Resource"]'):
+                raise FetchError('Tamworth requires browser verification.',86400)
+            raise FetchError('TenderLink public listing unavailable or changed. Check portal access.',86400)
+        expected=int(count[1].replace(',',''))
+        # Use table boundaries when present so column headings and footer
+        # dates cannot become part of a notice. Text-only listings still work.
+        rows=[' '.join(_text(tr).split()) for tr in soup.select('tr') if not tr.find('tr')]
+        entries=[r for r in rows if _TL_REF.search(r)]
+        if (len(entries)==expected and len(_TL_REF.findall(text))==expected and
+                all(_TL_DEADLINE.search(r) for r in entries)):
+            text=' '.join(entries)
+        parts=_TL_REF.split(text)
+        records={}
         for ref, detail in zip(parts[1::2], parts[2::2]):
-            match = re.search(r'(\d{1,2}/\d{1,2}/\d{4}\s+\d{1,2}:\d{2}\s*(?:AM|PM))\s*(AET|AEST|AEDT)\b',detail,re.I)
+            ref=ref.upper()
+            match=_TL_DEADLINE.search(detail)
             if not match or not detail[:match.start()].strip():
                 raise FetchError('Incomplete Tamworth notice')
-            closing = match[1] + ('' if match[2].upper() == 'AET' else ' '+match[2].upper())
+            closing=match[1]+('' if match[2].upper()=='AET' else ' '+match[2].upper())
             if date_parts(closing, 'Australia/Sydney')[0] is None or ref in records:
                 raise FetchError('Invalid Tamworth deadline or duplicate reference')
-            records[ref] = dict(external_id=ref, reference_no=ref,
-                title=detail[:match.start()].strip(), closing_at=closing, status='open',
-                tender_url=TL, organisation='Tamworth Regional Council')
-        if len(records) != expected:
+            records[ref]=dict(external_id=ref,reference_no=ref,
+                title=detail[:match.start()].strip(),closing_at=closing,status='open',
+                tender_url=TL,organisation='Tamworth Regional Council')
+        if len(records)!=expected:
             raise FetchError('Incomplete Tamworth notice count')
         return list(records.values()), None
 

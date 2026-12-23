@@ -128,6 +128,13 @@ def source_dict(source, row, cfg=None, last_result=None):
             'canonical_source_id': 'sl360' if mode == 'alias' else source.id,
             'last_received': last.get('received'),
             'last_collection_method': last.get('collection_method'),
+            **({'portal_revision': 'vps_daily_1',
+                'last_portal_revision': last.get('portal_revision'),
+                'last_portal_scheduled': last.get('portal_scheduled'),
+                'last_missing_publication_dates': last.get('portal_missing_dates'),
+                'last_details_pending': last.get('portal_detail_pending'),
+                'last_detail_refusal': any('HTTP 403' in str(w) for w in last.get('warnings') or [])}
+               if source.id in ('wa_tenders','tenderlink_tamworth') else {}),
             'supplier_access_configured': (bool(os.getenv('SA_TENDERS_USERNAME') and
                                                 os.getenv('SA_TENDERS_PASSWORD'))
                                            if source.format=='sa_html' else None),

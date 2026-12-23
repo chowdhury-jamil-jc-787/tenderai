@@ -656,6 +656,9 @@ def _weekly_page(client, accept):
 class WAHTMLAdapter(Adapter):
     accept = 'text/html, application/xhtml+xml'
     load_details = None
+    # The public browser reader only uses the weekly listing and public GET
+    # details. A date form refusal previously cancelled the whole detail queue.
+    weekly_only = False
 
     def parse(self, body, base):
         return parse_listing(body), None
@@ -663,7 +666,7 @@ class WAHTMLAdapter(Adapter):
     def collect(self, cfg, client_factory=FeedClient, capture=None, validators=None):
         # Always refresh the rolling search, even when yesterday's listing had an ETag.
         result = FeedResult()
-        direct = _mode() == 'auto'
+        direct = not self.weekly_only and _mode() == 'auto'
         with client_factory(cfg, self.source) as client:
             response = _weekly_page(client, self.accept)
             if response.url.split('?', 1)[0] != SEARCH_BASE:

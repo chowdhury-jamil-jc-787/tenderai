@@ -528,6 +528,12 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
         summary.update(unique=unique_received, discarded=rejected, skipped_non_electrical=rejected,
                        selected=len(retained), filtered_out=rejected,
                        storage_table=(NTTender if source.id == 'nt_tenders' else Tender).__tablename__)
+    if adapter is None and source.id in ('wa_tenders','tenderlink_tamworth'):
+        summary['portal_revision'] = 'vps_daily_1'
+        summary['portal_missing_dates'] = sum(not item.get('published_at') for item in retained.values())
+        if source.id == 'wa_tenders' and web_portals.reader(source.id)=='portal_browser':
+            summary['portal_detail_pending'] = sum(
+                not (r.get('raw_payload') or {}).get('detail') for r in result.records)
     if gemini and gemini.failures:
         summary['warnings'].append('Gemini lookup failed for one or more notices. Unresolved sites can be retried.')
     if geo_failed:
@@ -599,6 +605,11 @@ def _collect(db,cfg,source_id,scheduled=False,adapter=None):
             if not summary.get('not_modified'):
                 from app.adapters.web_portals import reader
                 summary['collection_method'] = (reader(source_id) if adapter is None else None) or source.format
+                if summary.get('portal_revision'):
+                    summary['portal_scheduled'] = bool(scheduled)
+                    log.info('VPS portal %s scheduled=%s received=%s electrical=%s missing_dates=%s detail_pending=%s',
+                        source_id,scheduled,summary.get('received'),summary.get('retained_candidates'),
+                        summary['portal_missing_dates'],summary.get('portal_detail_pending'))
                 summary.update(persist(s,cfg,source_id,run_id,records,at))
                 if source_id == 'nt_tenders' and cfg.nt_workflow:
                     # Same normalized identity, independent PKs. Combined reads exclude mirrors.

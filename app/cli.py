@@ -129,6 +129,13 @@ class PortalSource:
         return reader.collect(cfg, capture=capture)
 
 
+def vps_order(due, daily, local):
+    if local or not daily:
+        return due
+    first = {'tenderlink_tamworth': 0, 'wa_tenders': 1}
+    return sorted(due, key=lambda sid: first.get(sid, 2))
+
+
 def collect_due_source(db, cfg, source_id, *, browser=False):
     if source_id not in DIRECT_SOURCES:
         return collector.collect(db, cfg, source_id, scheduled=True)
@@ -501,7 +508,7 @@ def main():
                     due=collector.due_sources(db,cfg)
                     if due:
                         with post_fetch.stage(db,cfg):
-                            for source_id in due:
+                            for source_id in vps_order(due, cfg.daily_collection, local):
                                 if local and source_id not in BROWSER_SOURCES:
                                     continue
                                 # Reload settings for each source before claiming a lease.
