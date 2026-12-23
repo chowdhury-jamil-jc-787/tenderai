@@ -20,7 +20,7 @@ from app.services import collector, geo_cache, ingest, post_fetch
 from app.services.location import LocationResolver
 from app.services import area_routes
 from app.services.gemini_location import GeminiLocationService
-from app.services.ors_routes import ORSRoutesService, stored_route
+from app.services.ors_routes import ORSRoutesService, stored_route, renewal_age
 
 log = logging.getLogger(__name__)
 KEY = 'worksite_maintenance_v1'
@@ -57,7 +57,7 @@ def _claim(db, cfg, refs):
             runs = sorted((sid, run) for sid,run in s.execute(
                 select(SourceState.id,SourceState.last_success_run_id)))
             edits = s.get(AppSetting,'confirmed_route_change')
-            version = digest(["area-estimates-v1", edits.value if edits else None, cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
+            version = digest(["area-estimates-v2", edits.value if edits else None, cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
                               cfg.country,cfg.statuses,cfg.electrical_only,cfg.gemini_model,
                               cfg.gemini_location_ready,cfg.ors_ready,cfg.ors_cache_seconds,cfg.base_latitude,cfg.base_longitude])
             if state.get('version') == version and state.get('next',0)>stamp:
@@ -193,6 +193,7 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
         if fix:
             data = collector._with_location(data,fix,None)
             totals['repaired_centroids']+=1
+    area_routes.reviewed_state(data)
     ingest._reclassify(data,cfg,now())
     if data.get('location_verified'):
         totals['verified']+=1
@@ -200,8 +201,6 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
             totals['reviewed_localities']+=1
     if data.get('state'):
         totals['with_state']+=1
-    if cfg.ors_ready and cfg.geo_checks_per_run and cfg.enrich_after_fetch and not data.get('location_verified'):
-        retry |= area_routes.calculate(data,row.location_details or {},cfg,routes,deadline,totals,state)
     if cfg.ors_ready:
         for inbound, fingerprint, results, counted, missing in (
             (False, 'route_input_hash', ingest._ROUTE_RESULTS, 'routed', 'unavailable'),
@@ -209,14 +208,16 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
         ):
             route = stored_route(data,cfg,routes.cbd_refs,now(),to_cbd=inbound)
             key = routes.route_key(data,to_cbd=inbound)
-            if key and not route and cfg.ors_cache_seconds:
+            stamp_field = 'route_to_cbd_calculated_at' if inbound else 'route_calculated_at'
+            renew = route and (now()-route[stamp_field]).total_seconds() >= renewal_age(cfg)
+            if key and (not route or renew) and cfg.ors_cache_seconds:
                 # Avoid re-requesting identical unavailable journeys for
                 # mirror rows or shared worksites across slices of this pass.
                 misses = state.setdefault('road_misses', {})
                 if key in misses:
                     totals['ors_duplicate_misses'] += 1
                 else:
-                    route = routes.compute(data,deadline=deadline,to_cbd=inbound)
+                    route = routes.compute(data,deadline=deadline,to_cbd=inbound) or route
                     if routes.last_miss in (2009, 2010) and len(misses) < 256:
                         misses[key] = routes.last_miss
                 if not route:
@@ -228,13 +229,16 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
                     # A manual collection can occur between daily runs. Do not
                     # postpone refresh until a full day after that collection.
                     calculated = route['route_to_cbd_calculated_at' if inbound else 'route_calculated_at']
-                    due = int(calculated.replace(tzinfo=timezone.utc).timestamp()) + cfg.ors_cache_seconds + 1
+                    due = int(calculated.replace(tzinfo=timezone.utc).timestamp()) + renewal_age(cfg) + 1
                     state['next_route_check'] = min(state.get('next_route_check', due), due)
                 totals[counted]+=1
             else:
                 data.update(dict.fromkeys(results))
             data[fingerprint] = key
         data['cbd_name'] = routes.cbd_refs[data['state']]['name'].strip() if data['route_input_hash'] else None
+        if (cfg.geo_checks_per_run and cfg.enrich_after_fetch
+                and data.get('distance_from_cbd_km') is None and data.get('location_source')!='manual'):
+            retry |= area_routes.calculate(data,row.location_details or {},cfg,routes,deadline,totals,state)
     if not _commit(db,row,data,state):
         totals['changed_during_refresh']+=1
         retry = True

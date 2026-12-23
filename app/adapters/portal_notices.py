@@ -46,6 +46,8 @@ class Tamworth(Adapter):
             markup = body.encode() if isinstance(body,str) else body
             if b'_Incapsula_Resource' in markup or b'captcha' in markup.lower():
                 raise FetchError('Tamworth requires browser verification. Use an authorised Tamworth listing export.',86400)
+            if re.search(r'currently,? there are no open tenders for Tamworth Regional Council',text,re.I):
+                return [], None
             if re.search(r'All Current Tenders.*?\b(?:no current tenders|no (?:current )?tender notices (?:are )?current|no tenders currently)', text, re.I):
                 return [], None
             raise FetchError('TenderLink public listing unavailable or changed. Check portal access or use an authorised export.', 86400)
@@ -80,6 +82,10 @@ def _sa_login(client, doc):
             or {x.get('value') for x in form.select('input[name="tenantCode"]')}!={'sa'}
             or not form.select_one('input[name="businessType"][value="SUPPLIER"]')):
         raise FetchError('SA sign-in form changed. Check supplier access.', 86400)
+    if hasattr(client, 'supplier_login'):
+        _delay(client)
+        return client.supplier_login(dict(businessType='SUPPLIER',tenantCode='sa',
+            username=username,password=password,_csrf=token['value']))
     target = client.validate(SA+'/login')
     _delay(client)
     try:

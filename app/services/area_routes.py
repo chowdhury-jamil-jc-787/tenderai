@@ -3,11 +3,24 @@ import re
 from datetime import datetime, timezone
 from app.normalization import iso,digest
 from app.models import now
-from app.services.ors_routes import stored_route,ATTRIBUTION
+from app.services.ors_routes import stored_route,ATTRIBUTION,renewal_age
 
 # GeoNames AU, CC BY 4.0. Public locality points only, no building coordinates.
 # Each rule is scoped by organisation AND explicit project or service description.
 POINTS = {
+ 'Blackall':('QLD',2175650,-24.42327,145.46303),
+ 'Tambo':('QLD',2147518,-24.88187,146.25752),
+ 'Edinburgh':('SA',9973257,-34.74622,138.6375),
+ 'Port Wakefield':('SA',2063024,-34.1848,138.14531),
+ 'Wickham':('WA',8310788,-20.67474,117.13784),
+ 'Cullen Bay Ferry':('NT',9409209,-12.45168,130.81997),
+ 'Woodstock':('QLD',2143051,-19.6,146.83333),
+ 'Cairns':('QLD',2172797,-16.92366,145.76613),
+ 'Noosa Heads':('QLD',2155135,-26.39433,153.0901),
+ 'Lismore':('NSW',2160063,-28.81354,153.2773),
+ 'Commonwealth Park':('ACT',8154498,-35.28995,149.13722),
+ 'Geraldton':('WA',2070998,-28.77897,114.61459),
+ 'Holsworthy Station':('NSW',None,-33.9632,150.9567722),
  'Walgett':('NSW',2145049,-30.02461,148.11566),
  'Holsworthy':('NSW',2163270,-33.98333,150.96667),
  'Mount Barker':('SA',2065665,-35.06667,138.86667),
@@ -50,8 +63,70 @@ RULES=(
 CREDIT='GeoNames (https://www.geonames.org/), CC BY 4.0, adapted locality points'
 
 
+# Only these exact notices have reviewed planning references. A similarly named
+# buyer or a different contract can never inherit the same planning destination.
+STATION='public station reference only, site access excluded'
+REVIEW={
+ 'VP537685':('Blackall-Tambo Regional Council','pre-qualified suppliers refresh - trade services',
+             'regional supplier panel, example towns only',('Blackall','Tambo')),
+ 'RFT0891':('Power and Water Corporation','wurrumiyanga - new substation',
+            'drive to Darwin ferry only, crossing and Bathurst Island travel excluded',('Cullen Bay Ferry',)),
+ 'VP536640':('Torres Shire Council','scheduled maintenance - electrical',
+             'mainland freight planning only, onward island transport excluded',('Cairns',)),
+ 'S-EST11255':(DEF,'liverpool military area infrastructure works',STATION,('Holsworthy Station',)),
+ 'S-EST11111':(DEF,'holsworthy barracks road remediation works',STATION,('Holsworthy Station',)),
+ 'VP535389':('Lismore City Council','mobile library for rtrl',
+             'library service region example only, delivery point unconfirmed',('Lismore',)),
+ 'VP535970':('Department of Transport and Main Roads - PRS','north coast line (ncl) fleet replacement',
+             'rail corridor towns only, no manufacturing or delivery site confirmed',('Rockhampton','Cairns')),
+ 'VP535790':('Noosa Council','fire & electrical protection services',
+             'shire reference town only, individual facilities unconfirmed',('Noosa Heads',)),
+ '26AMSA137':('Australian Maritime Safety Authority','port walcott buoy mooring',
+              'nearby mainland locality only, marine transfer excluded',('Wickham',)),
+ 'A26/29':('National Capital Authority','central basin lighting project construction',
+           'public park on the basin circuit only, no work compound confirmed',('Commonwealth Park',)),
+ 'GWEOS/RFT/107645/1':('Department of Defence - CASG','hazardous area electrical support services',
+                       'two service localities only, confirm access separately',('Edinburgh','Port Wakefield')),
+ 'VP531963':('Townsville City Council','land within the lansdown eco-industrial precinct',
+             'nearby town only, check postponed tender dates',('Woodstock',)),
+ 'VP524329':('Western Power','reliability and system strength services for the north country',
+             'North Country regional centre only, connection point unconfirmed',('Geraldton',)),
+}
+MISSING={
+ 'VP537817':'National supplier network. A delivery address is needed for each order.',
+ '4626-2024-25':'Equipment supply. Check the delivery schedule for the receiving address.',
+ 'DOH-6107':'Electricity retail supply across facilities. No single installation site.',
+ '79859':'Electricity supply contract. Select a specific customer site before routing.',
+ 'T26-1004':'Darwin region maintenance. Select a building from the asset schedule.',
+}
+
+
+def reviewed(data):
+    entry=REVIEW.get((data.get('reference_no') or '').strip().upper())
+    if (entry and entry[0].casefold()==(data.get('organisation') or '').strip().casefold()
+            and entry[1] in ' '.join((data.get('title') or '').casefold().split())
+            and (data.get('country') or 'AU').strip().upper() in ('AU','AUS','AUSTRALIA')
+            and data.get('location_source')!='manual' and not (data.get('location_details') or {}).get('manual')):
+        return entry[2:]
+
+
+def reviewed_state(data):
+    if (not data.get('location_verified') and not data.get('state')
+            and data.get('reference_no')=='GWEOS/RFT/107645/1' and reviewed(data)):
+        data['state']='SA'
+        data['location_details']=dict(data.get('location_details') or {},state='SA',
+                                     state_basis='Published service localities, GWEOS/RFT/107645/1')
+
+
 def selection(data):
     """No guesses based solely on the buyer, state or site-visit address."""
+    plan=reviewed(data)
+    if plan:
+        if data.get('location_verified') and not (island(data) or
+                (plan[0]==STATION and data.get('location_precision') in ('suburb','gazetteer_locality')
+                 and (data.get('suburb') or '').casefold()=='holsworthy')):
+            return None
+        return plan if all(POINTS[n][0]==data.get('state') for n in plan[1]) else None
     if (data.get('location_verified') or data.get('location_source')=='manual'
             or (data.get('country') or 'Australia').lower() not in ('au','australia','aus')):
         return None
@@ -94,7 +169,7 @@ def island(data):
 
 
 def _key(data,refs):
-    return digest(['area-v1',data.get('state'),data.get('title'),data.get('description'),
+    return digest(['area-v2',data.get('reference_no'),data.get('state'),data.get('title'),data.get('description'),
                    data.get('organisation'),refs.get(data.get('state'))])
 
 
@@ -126,11 +201,11 @@ def calculate(data,old,cfg,routes,deadline,totals,state):
     retry=False
     for name in choice[1]:
         route=_valid(cache.get(name),name,cfg,routes.cbd_refs,now())
-        if not route:
+        if not route or (now()-route['route_calculated_at']).total_seconds()>=renewal_age(cfg):
             site=_waypoint(name)
             fingerprint=routes.route_key(site)
             if fingerprint and fingerprint not in state.get('road_misses',{}):
-                route=routes.compute(site,deadline=deadline)
+                route=routes.compute(site,deadline=deadline) or route
                 if not route:
                     retry |= bool(routes.limited or routes.failures or routes.skipped)
                     if routes.last_miss in (2009,2010) and len(state.setdefault('road_misses',{}))<256:
@@ -138,7 +213,7 @@ def calculate(data,old,cfg,routes,deadline,totals,state):
         if route:
             stamp=route['route_calculated_at']
             results[name]=dict(route,route_calculated_at=iso(stamp))
-            due=int(stamp.replace(tzinfo=timezone.utc).timestamp())+cfg.ors_cache_seconds+1
+            due=int(stamp.replace(tzinfo=timezone.utc).timestamp())+renewal_age(cfg)+1
             state['next_route_check']=min(state.get('next_route_check',due),due)
     totals['area_candidates']+=1
     totals['area_distances']+=len(results)
@@ -152,15 +227,16 @@ def display(row,item,cfg,refs,at,changed):
     item.update(planning_routes=[],route_note=None)
     if changed or item.get('distance_from_cbd_km') is not None:
         return
-    if island(item):
+    choice=selection(item)
+    if not choice and island(item):
         item['route_note']='Bathurst Island. Check ferry or other transport separately.'
         return
-    if item.get('location_verified'):
+    if not choice and item.get('location_verified'):
         item['route_note']='Road route pending or unavailable.'
         return
-    choice=selection(item)
     if not choice:
-        item['route_note']='No single worksite confirmed. Check the project scope or enter a verified address.'
+        item['route_note']=MISSING.get(item.get('reference_no'),
+            'No single worksite confirmed. Check the project scope or enter a verified address.')
         return
     item['route_note']='Area estimates only. '+choice[0].capitalize()+'.'
     evidence=vars(row).get('location_details') or {}
@@ -173,4 +249,5 @@ def display(row,item,cfg,refs,at,changed):
             item['planning_routes'].append(dict(origin=route['cbd_name'],destination=name+' '+item['state'],
                 basis=choice[0],estimated=True,driving_km=route['distance_from_cbd_km'],
                 driving_minutes=route['driving_duration_minutes'],calculated_at=iso(route['route_calculated_at']),
-                attribution=CREDIT+' | '+ATTRIBUTION))
+                attribution=(CREDIT if POINTS[name][1] else
+                             'Holsworthy railway station, Sydney, Wikipedia, CC BY-SA 4.0')+' | '+ATTRIBUTION))

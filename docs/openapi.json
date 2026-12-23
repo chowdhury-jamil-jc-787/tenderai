@@ -12721,7 +12721,10 @@
               "vic_html",
               "tas_html",
               "qld_json",
-              "deferred"
+              "deferred",
+              "sa_html",
+              "tamworth_html",
+              "sl360_public"
             ]
           },
           "enabled": {
@@ -12782,6 +12785,18 @@
           "lease_until": {
             "type": "string",
             "format": "date-time",
+            "nullable": true
+          },
+          "scheduled_reader": {
+            "type": "string",
+            "nullable": true
+          },
+          "last_collection_method": {
+            "type": "string",
+            "nullable": true
+          },
+          "supplier_access_configured": {
+            "type": "boolean",
             "nullable": true
           },
           "last_full_fetch_at": {

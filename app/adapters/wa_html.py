@@ -257,6 +257,8 @@ def _post_day(client, cfg, accept, target, day):
             raise FetchError('Fetch budget exceeded')
         clock.sleep(wait)
     client.last_request = clock.monotonic()
+    if hasattr(client, 'wa_release'):
+        return client.wa_release(url,fields,headers)
     try:
         with client.client.stream('POST', url, data=fields, headers=headers,
                                   follow_redirects=False,

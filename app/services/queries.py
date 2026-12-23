@@ -119,10 +119,12 @@ def source_dict(source, row, cfg=None, last_result=None):
         session = object_session(row)
         if session:
             last_result = session.scalar(select(FetchRun.result).where(FetchRun.id == row.last_success_run_id))
+    from app.adapters.web_portals import reader
     last = last_result or {}
     return {'id': source.id, 'name': source.name, 'format': source.format,
             'enabled': source.enabled, 'website': source.website,
             'collection_mode': mode,
+            'scheduled_reader': reader(source.id) if mode=='scheduled' else None,
             'canonical_source_id': 'sl360' if mode == 'alias' else source.id,
             'last_received': last.get('received'),
             'last_collection_method': last.get('collection_method'),

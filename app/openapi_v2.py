@@ -113,7 +113,10 @@ def extend_spec(spec):
         current_open=integer(description='Current count matching the configurable default list'),
         current_candidates=integer(description='Sum of stored confirmed, needs-review and rejected open classifications'))
     schemas['HealthResponse']['properties']['result']['properties']['api_version']=string(example='2.0.0')
-    schemas['Source']['properties'].update(last_full_fetch_at=timestamp(),consecutive_failures=integer(minimum=0))
+    schemas['Source']['properties']['format']['enum'] += ['sa_html','tamworth_html','sl360_public']
+    schemas['Source']['properties'].update(scheduled_reader=string(nullable=True),
+        last_collection_method=string(nullable=True),supplier_access_configured=boolean(nullable=True),
+        last_full_fetch_at=timestamp(),consecutive_failures=integer(minimum=0))
     # Replace misleading V1 query documentation.
     for path in ('/api/tenders','/api/tenders/latest','/api/tenders/review','/api/tenders/rejected'):
         op=paths[path]['get']; filters=op['parameters']

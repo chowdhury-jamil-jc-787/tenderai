@@ -306,6 +306,12 @@ def _budget(db, cfg, *, pause=0):
         return False
 
 
+def renewal_age(cfg):
+    # Start long-lived route renewals early. Public reads still enforce the original TTL.
+    ttl=cfg.ors_cache_seconds
+    return ttl-min(360,ttl//5) if ttl>=900 else ttl
+
+
 def _cached(db, key, ttl, result=None):
     """Bounded cache per application database instance. Never cache failures."""
     if db is None or ttl <= 0:
@@ -455,7 +461,7 @@ class ORSRoutesService:
             self.skipped += 1
             return None
         key = journey.key
-        cached = _cached(self.db, key, self.cfg.ors_cache_seconds)
+        cached = _cached(self.db, key, renewal_age(self.cfg))
         if cached is not None:
             self.cache_hits += 1
             return cached

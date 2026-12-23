@@ -369,6 +369,7 @@ def test_closing_cursor_and_filters(db,policy):
 
 
 def test_wa_html_details_cache_and_missing_dates(db,policy,monkeypatch):
+    monkeypatch.setenv("WA_PORTAL_READER","http")
     from app.http import FeedClient, Response
     from app.config import WA_URL
     from app.adapters.wa_html import WA_HOME
@@ -535,6 +536,7 @@ def wa_portal(monkeypatch):
 
 
 def test_wa_release_backfill_and_mobile_dates(db, policy, monkeypatch, wa_portal):
+    monkeypatch.setenv("WA_PORTAL_READER","http")
     """An existing undated record must keep its ID and deadline after backfill."""
     from app.services import paged_tender_queries
 

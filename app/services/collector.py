@@ -347,7 +347,11 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
     if db is not None and source.format == 'wa_html' and adapter is None:
         from app.adapters.wa_html import saved_details
         client.load_details = lambda ids: saved_details(db, ids)
-    result = client.collect(cfg, capture=capture, validators=validators) if validators and adapter is None else client.collect(cfg, capture=capture)
+    from app.adapters import web_portals
+    if adapter is None and web_portals.reader(source.id):
+        result = web_portals.collect(client, cfg, capture)
+    else:
+        result = client.collect(cfg, capture=capture, validators=validators) if validators and adapter is None else client.collect(cfg, capture=capture)
     if result.not_modified:
         return {}, {'not_modified': True, 'pages': result.pages, 'warnings': result.warnings,
                     'new': 0, 'updated': 0, 'unchanged': 0}
@@ -592,7 +596,8 @@ def _collect(db,cfg,source_id,scheduled=False,adapter=None):
             at=now()
             meta = summary.pop('_validators', {})
             if not summary.get('not_modified'):
-                summary['collection_method'] = source.format
+                from app.adapters.web_portals import reader
+                summary['collection_method'] = (reader(source_id) if adapter is None else None) or source.format
                 summary.update(persist(s,cfg,source_id,run_id,records,at))
                 if source_id == 'nt_tenders' and cfg.nt_workflow:
                     # Same normalized identity, independent PKs. Combined reads exclude mirrors.
