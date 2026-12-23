@@ -457,7 +457,8 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
     for item in items:
         item['route_status'] = _route_status(item, cfg)
         item['route_is_locality_estimate'] = bool(
-            item['route_status'] == 'available' and item.get('location_precision') == 'gazetteer_locality')
+            item['route_status'] == 'available' and item.get('location_precision') in
+            ('suburb', 'locality', 'gazetteer_locality', 'named_place'))
     cursor = None
     if more:
         cursor = page[-1][1] if legacy else f'{page[-1][0].isoformat()}|{page[-1][1]}'

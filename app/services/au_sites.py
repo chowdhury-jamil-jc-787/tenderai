@@ -177,6 +177,20 @@ def detect(resolver, record):
                 return _partial(None,'multiple_or_conflicting_sites',retry=True)
         return _partial(state,'multiple_or_conflicting_sites',GAZETTEER_API if state and not record.get('state') else None)
 
+    # Visit NSW publishes a map pin for this specific facility on Back
+    # Yamma Road. It is outside central Forbes. Do not use a town centroid.
+    if (issuer == 'forbes shire council' and not candidates and not location
+            and state in ('', None, 'NSW')
+            and re.search(r'\bat (?:the )?(?:forbes )?(?:cwle|central west livestock exchange)[. ]*$', title, re.I)
+            and re.search(r'\b(?:forbes )?central west livestock exchange\b', text, re.I)
+            and not re.search(r'\b(?:ACT|QLD|TAS|VIC|SA|NT|WA)\b', text)
+            and not any(SITE_LABEL.match(line) for line in scope)):
+        result = resolver.project_point('Central West Livestock Exchange, Back Yamma Road, Daroobalgie NSW',
+                                        'NSW', -33.3261405, 148.1580449, 'named_place')
+        result.update(suburb='Daroobalgie', location_source='government',
+                      evidence={'source': 'https://www.visitnsw.com/destinations/country-nsw/parkes-area/forbes/attractions/central-west-livestock-exchange'})
+        return result
+
     if not candidates and not state and location and not _REGION.search(location):
         # Missing state is only safe for a single national gazetteer match.
         if (not re.search(r'^location\s*:',desc,re.I|re.M)

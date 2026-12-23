@@ -338,7 +338,13 @@ In GET and POST /api/tenders/all, location_issue explains missing site evidence.
 A state alone does not supply a destination. route_is_locality_estimate indicates
 a drive to a representative locality, not a specific property entrance. For a
 locality only, an ORS worksite snap failure can trigger one budgeted retry
-within 1 km of that locality point. No straight-line fallback is used.
+within 1 km of that locality point. This includes verified suburb centres.
+Only a worksite-specific ORS 2010 response qualifies. Exact addresses, manual
+points and CBD endpoints keep their original search radius. A 2009 response
+means no connection was found. Neither case creates a straight-line fallback.
+The worker counts terminal ORS 2009/2010 responses separately from unexpected
+HTTP failures, skips duplicate misses by direction within a refresh pass, and
+forgets these misses at completion. The next scheduled pass can try again.
 
 Display `route_attribution` alongside the automatic distance and duration.
 © openrouteservice.org by HeiGIT | Map data © OpenStreetMap contributors

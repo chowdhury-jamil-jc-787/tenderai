@@ -12,6 +12,7 @@ import time
 from uuid import uuid4
 
 from sqlalchemy import select, func
+from app.errors import FetchError
 from app.models import Tender, NTTender, SourceState, now
 from app.models_v2 import AppSetting, Opportunity
 from app.normalization import digest, iso
@@ -54,7 +55,7 @@ def _claim(db, cfg, refs):
             # another pass even when the daily collection gate is closed.
             runs = sorted((sid, run) for sid,run in s.execute(
                 select(SourceState.id,SourceState.last_success_run_id)))
-            version = digest([cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
+            version = digest(["suburb-roads-v1", cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
                               cfg.country,cfg.statuses,cfg.electrical_only,cfg.gemini_model,
                               cfg.gemini_location_ready,cfg.ors_ready,cfg.ors_cache_seconds,cfg.base_latitude,cfg.base_longitude])
             if state.get('version') == version and state.get('next',0)>stamp:
@@ -76,6 +77,7 @@ def _finish(db, state, totals, retry):
         state.update(totals=dict(accumulated),token=None,until=0,
                      active=state['table']<len(MODELS), retry=retry or state.get('retry',False))
         if not state['active']:
+            state.pop('road_misses', None)
             stamp = int(time.time())
             next_pass = stamp + (3600 if state['retry'] else 86400)
             if state.get('next_route_check'):
@@ -188,7 +190,15 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
             route = stored_route(data,cfg,routes.cbd_refs,now(),to_cbd=inbound)
             key = routes.route_key(data,to_cbd=inbound)
             if key and not route and cfg.ors_cache_seconds:
-                route = routes.compute(data,deadline=deadline,to_cbd=inbound)
+                # Avoid re-requesting identical unavailable journeys for
+                # mirror rows or shared worksites across slices of this pass.
+                misses = state.setdefault('road_misses', {})
+                if key in misses:
+                    totals['ors_duplicate_misses'] += 1
+                else:
+                    route = routes.compute(data,deadline=deadline,to_cbd=inbound)
+                    if routes.last_miss in (2009, 2010) and len(misses) < 256:
+                        misses[key] = routes.last_miss
                 if not route:
                     totals[missing]+=1
                     retry |= bool(routes.limited or routes.failures or routes.skipped)
@@ -216,6 +226,19 @@ def tick(db,cfg):
         if acquired:
             return _tick(db,cfg)
     return None
+
+
+def _lookup_failure(exc):
+    # Never print URLs, query parameters, site text or exception messages.
+    for prefix, label in (
+        ('Fetch budget exceeded', 'budget'), ('HTTP 429:', 'rate_limit'),
+        ('HTTP network error', 'network'), ('HTTP ', 'http'),
+        ('National gazetteer', 'gazetteer'), ('NSW ', 'nsw'),
+        ('Government location API', 'response'), ('Base address', 'base'),
+    ):
+        if str(exc).startswith(prefix):
+            return 'lookup_' + label
+    return 'lookup_other'
 
 
 def _tick(db,cfg):
@@ -271,12 +294,18 @@ def _tick(db,cfg):
                         # Keep advancing on isolated provider/data errors.
                         totals['errors']+=1
                         retry=True
-                        log.warning('Worksite refresh deferred for %s %d (%s)',row.source_id,row.id,type(exc).__name__)
+                        kind = type(exc).__name__
+                        if isinstance(exc, FetchError):
+                            kind = _lookup_failure(exc)
+                            totals[kind] += 1
+                        log.warning('Worksite refresh deferred for %s %d (%s)',row.source_id,row.id,kind)
                 state.pop('deferred',None)
                 state['cursor']=row.id
                 if (ai.calls and ai.calls>=cfg.gemini_max_calls_per_run) or (
                         routes.calls and routes.calls>=cfg.ors_max_calls_per_run):
                     break
+            totals.update(routes.diagnostics)
+            totals.setdefault("ors_wider_attempts", 0)
             totals.update(gemini_calls=ai.calls,ors_calls=routes.calls,
                           gemini_cache_hits=ai.cache_hits,ors_cache_hits=routes.cache_hits,
                           gemini_failures=ai.failures,ors_failures=routes.failures)

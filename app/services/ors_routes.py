@@ -9,11 +9,13 @@ credentials are written to tender history or the shared quota record.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import json
 import logging
 import math
+import re
+from collections import Counter
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 from threading import Lock
@@ -152,8 +154,13 @@ def _outbound(record, refs, overrides=None):
         name = ref.get("name")
     if origin is None or not isinstance(name, str) or not 1 <= len(name.strip()) <= 160:
         return None
-    return _Journey(state, name.strip(), origin, destination,
-                    _get(record, "location_precision") == "gazetteer_locality" and not _SITE_KEYS.intersection(ov))
+    representative = (
+        _get(record, "location_precision") in ("suburb", "gazetteer_locality")
+        and not _SITE_KEYS.intersection(ov)
+        and _get(record, "location_source") != "manual"
+        and not _get(_get(record, "location_details"), "manual", False)
+    )
+    return _Journey(state, name.strip(), origin, destination, representative)
 
 
 def stored_route(row, cfg, refs, at, *, to_cbd=False):
@@ -172,8 +179,14 @@ def stored_route(row, cfg, refs, at, *, to_cbd=False):
     if not isinstance(stamp, datetime) or not 0 <= (at-stamp).total_seconds() < cfg.ors_cache_seconds:
         return None
     journey = _journey(row, refs, to_cbd=to_cbd)
-    if not journey or journey.key != _get(row, fingerprint) or journey.cbd_name != _get(row, "cbd_name"):
+    if not journey or journey.cbd_name != _get(row, "cbd_name"):
         return None
+    if journey.key != _get(row, fingerprint):
+        # Prior suburb measurements used the stricter road search. Reuse
+        # them until normal expiry only when both endpoints still match.
+        if not (journey.locality and _get(row, "location_precision") == "suburb"
+                and replace(journey, locality=False).key == _get(row, fingerprint)):
+            return None
     result = {f:_get(row, f) for f in (distance, duration, fingerprint, timestamp)}
     if any(type(v) not in (int,float) or not math.isfinite(v) or v < 0
            for v in (result[distance], result[duration])):
@@ -314,6 +327,27 @@ def _cached(db, key, ttl, result=None):
     return None
 
 
+def _road_error(data, journey):
+    """Extract only recognised error codes and the problem endpoint."""
+    try:
+        body = json.loads(data)
+    except (ValueError, RecursionError):
+        return None, "unknown"
+    error = _get(body, "error")
+    code = _get(error, "code")
+    if type(code) is not int or code not in (2009, 2010):
+        return None, "unknown"
+    if code == 2009:
+        return code, "connection"
+    text = _get(error, "message")
+    indices = set(re.findall(r"\b(?:point|coordinate)\s+(\d+)\s*:", text, re.I)) if isinstance(text, str) else set()
+    if indices == ({"0"} if journey.to_cbd else {"1"}):
+        return code, "worksite"
+    if indices == ({"1"} if journey.to_cbd else {"0"}):
+        return code, "cbd"
+    return code, "unknown"
+
+
 class ORSRoutesService:
     """Bounded, sequential client. Instantiate once per run, never per row.
 
@@ -335,6 +369,8 @@ class ORSRoutesService:
         self.calls = 0
         self.failures = 0
         self.no_routes = 0
+        self.diagnostics = Counter()
+        self.last_miss = None
         self.skipped = 0
         self.duplicates = 0
         self._paused = False
@@ -374,8 +410,8 @@ class ORSRoutesService:
                 _budget(self.db, self.cfg, pause=_retry_seconds(response.headers.get("Retry-After")))
             # Only ORS code 2010 (no nearby road) at the worksite may expand
             # a representative locality search. Never move a precise/manual site.
-            can_expand = (not wider and journey.locality and response.status_code in (400,404))
-            if not can_expand:
+            inspect_error = response.status_code in (400, 404)
+            if not inspect_error:
                 response.raise_for_status()
             data = bytearray()
             for chunk in response.iter_bytes():
@@ -384,15 +420,20 @@ class ORSRoutesService:
                 if len(data) + len(chunk) > 65536:
                     raise ValueError("Oversized route response")
                 data.extend(chunk)
-            if can_expand:
-                payload = json.loads(data)
-                err = payload.get("error") if isinstance(payload,dict) else None
-                message = str(err.get("message","")).lower() if isinstance(err,dict) else ""
-                site_index = 0 if journey.to_cbd else 1
-                if not (isinstance(err,dict) and err.get("code")==2010 and
-                        (f"point {site_index}:" in message or f"coordinate {site_index}:" in message)):
+            if inspect_error:
+                code, side = _road_error(data, journey)
+                if code is None:
+                    if response.status_code == 404:
+                        self.diagnostics["ors_unknown_404"] += 1
                     response.raise_for_status()
-        if can_expand:
+                if wider or not journey.locality or side != "worksite" or code != 2010:
+                    self.last_miss = code
+                    self.diagnostics[f"ors_{code}_{side}"] += 1
+                    log.info("Driving route unavailable (HTTP %d, ORS %d, %s, %s, wider=%s)",
+                             response.status_code, code, side,
+                             "to_cbd" if journey.to_cbd else "from_cbd", wider)
+                    return None
+        if inspect_error:
             if (self.calls >= self.cfg.ors_max_calls_per_run
                     or (deadline is not None and deadline-time.monotonic()<1)
                     or not _budget(self.db,self.cfg)):
@@ -401,10 +442,15 @@ class ORSRoutesService:
             self.calls += 1
             if deadline is not None:
                 timeout = min(timeout, max(0.1, deadline-time.monotonic()))
-            return self._request(journey,timeout,deadline,wider=True)
+            self.diagnostics["ors_wider_attempts"] += 1
+            result = self._request(journey,timeout,deadline,wider=True)
+            if result is not None:
+                self.diagnostics["ors_wider_successes"] += 1
+            return result
         return _parse(json.loads(data), journey)
 
     def _compute(self, journey, deadline):
+        self.last_miss = None
         if journey is None or not self.cfg.ors_ready:
             self.skipped += 1
             return None
