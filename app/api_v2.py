@@ -516,3 +516,23 @@ def combined_favorite(combined_id):
             s.delete(star)
             a.audit(s, actor(), 'favourite.removed', tender_id=key)
     return response(result=dict(combined_id=combined_id, opportunity_id=key, personal_favorite=adding))
+
+
+@bp.post('/sources/notice-import')
+@auth(permission='sources.manage', user_only=True)
+def authorised_notice_import():
+    """An admin can submit an approved notice export. Never accept portal sessions."""
+    from app.services.notice_import import current_listings,import_groups
+    db,cfg=context()
+    data=body('csv', required=('csv',))
+    if not isinstance(data['csv'],str):
+        raise ValueError('Supply notice CSV text')
+    a.rate_limit(db,'notice-import',str(actor()),20,300)
+    groups=current_listings(cfg,data['csv'].encode('utf8'))
+    with db.transaction() as session:
+        a.audit(session,actor(),'sources.notice_import_requested',
+                counts={sid:len(rows) for sid,rows in groups.items()})
+    jobs=import_groups(db,cfg,groups)
+    return response(result=[dict(source_id=j['source_id'],job_id=j['id'],
+            received=j['result']['received'],new=j['result']['new'],
+            updated=j['result']['updated']) for j in jobs])

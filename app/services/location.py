@@ -3,8 +3,7 @@
 Gazetteer points are representative locations, not surveyed work footprints.
 Named places are assessed using conservative locality bounds, never a nearest
 name match or the issuing organisation's office address. Gemini may identify
-a candidate in public tender text. Only a government lookup can confirm the
-automatic location. Driving routes are requested separately for display.
+a candidate in public tender text. A reviewed facility may also use a documented GeoNames locality estimate. Driving routes are requested separately for display.
 """
 from __future__ import annotations
 

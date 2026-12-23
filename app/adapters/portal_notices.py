@@ -43,6 +43,9 @@ class Tamworth(Adapter):
         text = ' '.join(_text(BeautifulSoup(body, 'html.parser')).split())
         count = re.search(r'following\s+([\d,]+)\s+tender notices? (?:are|is) current', text, re.I)
         if not count:
+            markup = body.encode() if isinstance(body,str) else body
+            if b'_Incapsula_Resource' in markup or b'captcha' in markup.lower():
+                raise FetchError('Tamworth requires browser verification. Use an authorised Tamworth listing export.',86400)
             if re.search(r'All Current Tenders.*?\b(?:no current tenders|no (?:current )?tender notices (?:are )?current|no tenders currently)', text, re.I):
                 return [], None
             raise FetchError('TenderLink public listing unavailable or changed. Check portal access or use an authorised export.', 86400)
@@ -66,19 +69,23 @@ class Tamworth(Adapter):
 
 def _sa_login(client, doc):
     """One normal supplier sign-in, only when configured by the operator."""
-    username = os.getenv('SA_TENDERS_USERNAME')
+    username = (os.getenv('SA_TENDERS_USERNAME') or '').strip()
     password = os.getenv('SA_TENDERS_PASSWORD')
     if not username or not password:
         raise FetchError('SA requires supplier access. Set SA_TENDERS_USERNAME and SA_TENDERS_PASSWORD in the private server environment or use an approved export.', 86400)
     form = doc.select_one('form#supplierLoginForm[action="/login"][method="post" i]')
     token = form.select_one('input[name="_csrf"]') if form else None
-    if not token or not token.get('value') or not form.select_one('input[name="password"]'):
+    if (not token or not token.get('value') or not form.select_one('input[name="password"]')
+            or not form.select_one('input[name="username"]')
+            or {x.get('value') for x in form.select('input[name="tenantCode"]')}!={'sa'}
+            or not form.select_one('input[name="businessType"][value="SUPPLIER"]')):
         raise FetchError('SA sign-in form changed. Check supplier access.', 86400)
     target = client.validate(SA+'/login')
     _delay(client)
     try:
         with client.client.stream('POST',target, data=dict(businessType='SUPPLIER',tenantCode='sa',
                 username=username,password=password,_csrf=token['value']),
+                headers={'Origin':SA,'Referer':SA+'/login'},
                 timeout=min(client.cfg.http_timeout,client.remaining()),follow_redirects=False) as r:
             if r.status_code not in (302,303) or not r.headers.get('location'):
                 raise FetchError('SA supplier sign-in needs attention. Check account or MFA.', 86400)
@@ -144,7 +151,11 @@ class SouthAustralia(Adapter):
                     raise FetchError('Incomplete SA pagination')
                 seen.add(url)
                 response = client.get(url,'text/html')
-                if len(seen)==1 and response.url.split('?')[0].rstrip('/')==SA+'/login':
+                page = urlsplit(response.url)
+                if (len(seen)==1 and page.scheme=='https' and page.netloc=='www.tenders.sa.gov.au'
+                        and (page.path.rstrip('/')=='/login' or
+                             (b'supplierLoginForm' in response.body and b'data-tender-code' not in response.body
+                              and b'Records:' not in response.body))):
                     _sa_login(client,BeautifulSoup(response.body,'html.parser'))
                     response = client.get(url,'text/html')
                 rows,count,url = sa_page(response.body,response.url)

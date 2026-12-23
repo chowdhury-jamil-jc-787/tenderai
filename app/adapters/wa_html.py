@@ -615,7 +615,12 @@ WA_HOME = 'https://' + WA_HOST + '/watenders/index.do'
 
 def _weekly_page(client, accept):
     """Use the current public menu in the same cookie jar as the listing."""
-    home = client.get(WA_HOME, accept)
+    try:
+        home = client.get(WA_HOME, accept)
+    except FetchError as exc:
+        if str(exc).startswith('HTTP 403'):
+            raise FetchError('HTTP 403 at WA landing page. Use the authorised WA listing import.',max(86400,exc.retry_after or 0)) from None
+        raise
     if home.url.split('?', 1)[0] != WA_HOME:
         raise FetchError('WA landing page redirected. Previous notices retained.')
     soup = BeautifulSoup(home.body, 'html.parser')
@@ -634,7 +639,15 @@ def _weekly_page(client, accept):
         if 'CSRFNONCE' in params and not re.fullmatch('[a-zA-Z0-9_-]{1,160}', params['CSRFNONCE'][0]):
             continue
         # No second attempt or alternate endpoint on refusal. Never save the menu URL.
-        return client.get(link, accept)
+        # Supply the actual navigation source, never a session-bearing URL.
+        if isinstance(client, FeedClient):
+            client.client.headers['Referer'] = WA_HOME
+        try:
+            return client.get(link, accept)
+        except FetchError as exc:
+            if str(exc).startswith('HTTP 403'):
+                raise FetchError('HTTP 403 at WA weekly listing. Use the authorised WA listing import.',max(86400,exc.retry_after or 0)) from None
+            raise
     raise FetchError('WA New This Week link missing. Previous notices retained.')
 
 

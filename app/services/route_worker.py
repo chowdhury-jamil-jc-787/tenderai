@@ -55,7 +55,7 @@ def _claim(db, cfg, refs):
             # another pass even when the daily collection gate is closed.
             runs = sorted((sid, run) for sid,run in s.execute(
                 select(SourceState.id,SourceState.last_success_run_id)))
-            version = digest(["suburb-roads-v1", cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
+            version = digest(["reviewed-localities-v1", cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
                               cfg.country,cfg.statuses,cfg.electrical_only,cfg.gemini_model,
                               cfg.gemini_location_ready,cfg.ors_ready,cfg.ors_cache_seconds,cfg.base_latitude,cfg.base_longitude])
             if state.get('version') == version and state.get('next',0)>stamp:
@@ -180,6 +180,8 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
     ingest._reclassify(data,cfg,now())
     if data.get('location_verified'):
         totals['verified']+=1
+        if data.get('location_source')=='geonames':
+            totals['reviewed_localities']+=1
     if data.get('state'):
         totals['with_state']+=1
     if cfg.ors_ready:
@@ -306,6 +308,7 @@ def _tick(db,cfg):
                     break
             totals.update(routes.diagnostics)
             totals.setdefault("ors_wider_attempts", 0)
+            totals.setdefault("reviewed_localities", 0)
             totals.update(gemini_calls=ai.calls,ors_calls=routes.calls,
                           gemini_cache_hits=ai.cache_hits,ors_cache_hits=routes.cache_hits,
                           gemini_failures=ai.failures,ors_failures=routes.failures)

@@ -1,4 +1,4 @@
-"""Import approved notice data. The worker never signs in to a supplier portal."""
+"""Import approved notice data. No supplier sign-in is needed to process files."""
 import csv
 from dataclasses import replace
 from io import StringIO
@@ -16,11 +16,12 @@ from app.normalization import date_parts, plain_text, prepare, STATES, STATUS
 
 log = logging.getLogger(__name__)
 PORTALS = {
+    'wa_tenders': ('Australia/Perth', {'www.tenders.wa.gov.au'}),
     'sa_tenders': ('Australia/Adelaide', {'www.contracts.sa.gov.au', 'www.tenders.sa.gov.au'}),
     'sl360': ('Australia/Sydney', {'public.sl360.au', '360providers.apetsoftware.com.au'}),
     'tenderlink_tamworth': ('Australia/Sydney', {'portal.tenderlink.com'}),
 }
-ALIASES = {'sa': 'sa_tenders', 'providers360': 'sl360', '360': 'sl360',
+ALIASES = {'wa': 'wa_tenders', 'sa': 'sa_tenders', 'providers360': 'sl360', '360': 'sl360',
            'tamworth': 'tenderlink_tamworth', 'tenderlink': 'tenderlink_tamworth'}
 NAMES = {'source':'source_id', 'reference':'reference_no', 'notice_id':'reference_no',
          'tender_code':'reference_no', 'buyer':'organisation', 'agency':'organisation',
@@ -40,7 +41,7 @@ def _column(name):
 
 def _source(cfg, sid):
     spec = cfg.sources.get(sid)
-    if not spec or sid not in PORTALS or spec.format not in ('deferred','sa_html','sl360_public','tamworth_html'):
+    if not spec or sid not in PORTALS or spec.format not in ('deferred','sa_html','sl360_public','tamworth_html','wa_html'):
         raise FetchError('Import requires a supported portal catalogue entry.')
     # This transient object cannot be scheduled or passed to the network registry.
     return replace(spec, format='authorised_csv', enabled=True, timezone=PORTALS[sid][0])
@@ -67,6 +68,12 @@ def _record(row, spec, line):
             valid = False
         if not valid:
             fail('use a permanent public HTTPS link for this portal or leave it blank.')
+    if spec.id == 'wa_tenders':
+        from app.adapters.wa_html import detail_id, DETAIL_BASE
+        number = row.get('external_id') or (detail_id(link) if link else '')
+        if not re.fullmatch(r'[0-9]{1,32}',number) or (link and detail_id(link)!=number):
+            fail('WA requires a permanent numeric notice ID or its tender details URL.')
+        row.update(external_id=number, tender_url=f'{DETAIL_BASE}?id={number}&action=display-tender-details')
     state = row.get('state','')
     if state and STATES.get(state.casefold(), state.upper()) not in STATES.values():
         fail('invalid state.')
@@ -98,6 +105,10 @@ def _record(row, spec, line):
 def parse_export(cfg, path):
     with Path(path).open('rb') as stream:
         data = stream.read(cfg.max_bytes + 1)
+    return parse_bytes(cfg, data)
+
+
+def parse_bytes(cfg, data):
     if len(data) > cfg.max_bytes or b'\0' in data:
         raise FetchError('Invalid or oversized CSV file.')
     groups = {}
@@ -137,9 +148,29 @@ class _Export:
                           warnings=['Authorised CSV import. No portal request was made.'])
 
 
+def current_listings(cfg, data):
+    """Validate an entire saved public listing before starting any collection."""
+    from app.models import now
+    groups = parse_bytes(cfg,data)
+    if not groups.keys() <= {'wa_tenders','sa_tenders','tenderlink_tamworth'}:
+        raise FetchError('Supported exports are WA, SA and Tamworth.')
+    stamp = now()
+    for sid, rows in groups.items():
+        if not cfg.sources[sid].enabled:
+            raise FetchError('Source is disabled.')
+        for row in rows:
+            deadline = date_parts(row.get('closing_at'),PORTALS[sid][0])[2]
+            if row['status'] != 'open' or not deadline or deadline <= stamp:
+                raise FetchError('Only open notices with a future deadline are accepted.')
+    return groups
+
+
 def import_file(db, cfg, path):
+    return import_groups(db,cfg,parse_export(cfg,path))
+
+
+def import_groups(db,cfg,groups):
     from app.services import collector
-    groups = parse_export(cfg, path)
     jobs = []
     from app.services import post_fetch
     with post_fetch.stage(db,cfg):
@@ -160,7 +191,8 @@ def poll_inbox(db, cfg, folder=None):
     info = root.stat()
     if os.name == 'posix' and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
         raise FetchError('The import inbox must be worker-owned and private (0700).')
-    for path in sorted(root.glob('*.csv')):
+    for path in sorted(p for p in root.iterdir() if p.suffix.lower()=='.csv'
+                       or re.fullmatch(r'(sa|wa|tamworth)(?:-[-a-z0-9_]+)?\.html?',p.name,re.I)):
         if path.is_symlink() or not path.is_file() or path.stat().st_mtime > time.time()-30:
             continue
         claimed = root / (path.name + '.' + uuid4().hex + '.processing')
@@ -169,7 +201,12 @@ def poll_inbox(db, cfg, folder=None):
         except FileNotFoundError:
             continue
         try:
-            jobs = import_file(db, cfg, claimed)
+            if path.suffix.lower()=='.csv':
+                jobs = import_file(db, cfg, claimed)
+            else:
+                from app.services.portal_files import notice_csv
+                data = notice_csv([(path.name,claimed)],cfg.max_bytes)
+                jobs = import_groups(db,cfg,current_listings(cfg,data))
         except Exception as exc:
             claimed.rename(claimed.with_suffix('.failed'))
             log.error('Notice import failed (%s). Inspect the private inbox.', safe_error(exc))

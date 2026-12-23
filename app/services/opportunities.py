@@ -328,6 +328,8 @@ def effective(t, op, cfg, config, *, at=None, detail=False, current=None):
     values['outcome'] = ov.get('outcome', 'Pending' if op and op.workflow == 'submitted' else None)
     _site_fields(t, ov, config, values)
     _directions(values, cfg)
+    if values.get('location_source') == 'geonames':
+        values['location_attribution'] = 'Locality estimate from GeoNames (https://www.geonames.org/) CC BY 4.0'
     if (values['location_verified'] and values['distance_from_cbd_km'] is None
             and not (_SITE_FIELDS | _ORIGIN_FIELDS | {'distance_from_cbd_km'}).intersection(ov)):
         saved = stored_route(t, cfg, config['cbd'], at)

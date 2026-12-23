@@ -195,6 +195,23 @@ def persist(s, cfg, source_id, run_id, records, now, *, target=None):
             if prev is None and cutoff and deadline and deadline < cutoff:
                 stats['expired_skipped'] = stats.get('expired_skipped', 0) + 1
                 continue
+            # A saved listing may omit detail fields already confirmed by
+            # the portal. Never erase those fields on a matching summary.
+            if (prev is not None and source_id in ('wa_tenders','sa_tenders','tenderlink_tamworth')
+                    and ((data.get('raw_payload') or {}).get('fields') or {}).get('origin')=='authorised_csv'
+                    and prev.reference_no==data.get('reference_no') and prev.title==data.get('title')):
+                if not data.get('published_at'):
+                    data['published_at']=prev.published_at
+                for name in ('documents','organisation','categories','description','tender_url'):
+                    if not data.get(name):
+                        data[name]=getattr(prev,name)
+                if data.get('specification_document_count') is None:
+                    data['specification_document_count']=prev.specification_document_count
+                previous_fields=(prev.raw_payload or {}).get('fields') or {}
+                if source_id=='wa_tenders' and isinstance(previous_fields,dict) and previous_fields.get('detail'):
+                    data['raw_payload']=dict(data['raw_payload'],fields={**previous_fields,**data['raw_payload']['fields']})
+                    if len(prev.description or '')>len(data.get('description') or ''):
+                        data['description']=prev.description
             _prepare_site(data, prev, cfg, now, source_id)
             # Use the same normalized content on insert and replay.
             data['content_hash'] = source_hash(data)

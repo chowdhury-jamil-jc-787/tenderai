@@ -146,6 +146,10 @@ def extend_spec(spec):
             op['responses'][str(status)]=op['responses'].pop('200')
         op['responses']['429']={'description':'Too many requests','content':{'application/json':{'schema':ref('Envelope')}}}
         paths.setdefault(path,{})[method]=op
+    schemas['NoticeImportRequest']=dict(obj({'csv':string(maxLength=65536)},('csv',)),additionalProperties=False)
+    add('/api/sources/notice-import','post','Import authorised WA, SA or Tamworth notices','Sources',
+        request='NoticeImportRequest',permission='sources.manage',
+        description='One complete export of open notices with closing dates. Maximum JSON body 65536 bytes.')
     add('/api/auth/login','post','Sign in with username or email','Authentication',
         schema='TokenResponse',request='LoginRequest',public=True,
         description='Provide exactly one login identity and the existing password. Both login methods share account rate limits.')

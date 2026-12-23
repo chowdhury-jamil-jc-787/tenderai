@@ -121,6 +121,10 @@ def detect(resolver, record):
         state = code
     if NON_SITE.search(title) or _AVOID.search(title) or NON_SITE.search(location) or _AVOID.search(location):
         return _partial(state,'site_unconfirmed')
+    from app.services.reviewed_places import reviewed_site
+    reviewed = reviewed_site(resolver,record)
+    if reviewed is not None:
+        return reviewed
     # Explicit state-only coverage can still be useful for a multi-site notice.
     region = re.search(r'\b(?:across|throughout|sites (?:located )?in|project state\s*:)\s*('
                        + STATE_PATTERN + r')(?=[.;\n]|$)',text,re.I)
