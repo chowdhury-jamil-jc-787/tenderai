@@ -16,7 +16,7 @@ from app.models import (
 )
 from app.normalization import prepare, iso, digest
 from app.services.filters import business_rejection_reason, location_rejection_reason, electrical_match
-from app.services import geo_cache, lifecycle
+from app.services import geo_cache, lifecycle, post_fetch
 from types import SimpleNamespace
 from app.services.location import LocationResolver, verified_site_fields
 from app.services.gemini_location import GeminiLocationService
@@ -322,8 +322,8 @@ def _site_key(source, cfg, record):
 def _add_route_inputs(data, routes):
     """Prepare verified endpoints without paying for routes at collection time.
 
-    Only operator/source inputs belong in storage. The list API can request
-    road metrics for the visible page and apply private overrides there.
+    This step computes local endpoint fingerprints only. The worker uses
+    them to reuse stored measurements when both endpoints still match.
     """
     if routes is None or not data['location_verified'] or data.get('state') not in routes.cbd_refs:
         return False
@@ -390,6 +390,7 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
     # Prioritize candidates when the lookup budget is limited.
     ordered = sorted(records, key=lambda key: (not records[key]['electrical_relevant'], key not in candidates))
     # Probes and saved-file previews must not incur Gemini or Routes charges.
+    deferred = db is not None and cfg.enrich_after_fetch
     enrich = db is not None and cfg.gemini_location_ready
     can_geo = bool(cfg.base_address or cfg.base_latitude is not None or cfg.electrical_ingest
                    or enrich or cfg.ors_ready)
@@ -407,7 +408,7 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
             except (SQLAlchemyError, ValueError, TypeError) as exc:
                 log.warning('CBD settings unavailable (%s)', type(exc).__name__)
                 result.warnings.append('CBD references unavailable. Route preparation deferred.')
-        if enrich and cfg.geo_checks_per_run and deadline - time.monotonic() > 5:
+        if not deferred and enrich and cfg.geo_checks_per_run and deadline - time.monotonic() > 5:
             answers = {}
             gemini = stack.enter_context(GeminiLocationService(geo_cfg, cache=answers))
             # Only prepare AI cache lookups for records that can actually be
@@ -428,9 +429,13 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
                 # Manual site edits remain in Opportunity.overrides. Do not copy
                 # private changes into source records or the shared lookup cache.
                 match = previous or match or {'verified': False, 'reason': 'manual_location_pending'}
-            elif match is not None:
+            elif deferred and previous:
+                # Saved evidence for identical source inputs outranks stale negatives.
+                match = previous
+                reused += 1
+            elif match is not None and (not deferred or match.get('verified')):
                 cache_hits += 1
-            elif (can_geo and not geo_failed and checks < cfg.geo_checks_per_run
+            elif (not deferred and can_geo and not geo_failed and checks < cfg.geo_checks_per_run
                   and deadline - time.monotonic() > 5):
                 try:
                     if resolver is None:
@@ -463,6 +468,8 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
                     log.warning('Location enrichment paused (%s)', type(exc).__name__)
                     geo_failed = True
                     match = None
+            if deferred and match and not match.get('verified') and key not in protected:
+                match = None
             if match is None and previous:
                 match = previous
                 reused += 1
@@ -496,7 +503,8 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
     confirmed = {k:r for k,r in retained.items() if r['match_status'] == MATCH_CONFIRMED}
     counts = Counter(r['match_status'] for r in retained.values())
     summary = summarize(result, records, duplicates, confirmed)
-    summary.update(business_candidates=len(candidates), location_checks=checks,
+    summary.update(enrichment_mode='after_fetch' if deferred else 'inline',
+        ors_calls=0, business_candidates=len(candidates), location_checks=checks,
         location_verified=verified, location_cache_hits=cache_hits,
         location_reused=reused, manual_sites_protected=len(protected),
         gemini_calls=gemini.calls if gemini else 0,
@@ -545,6 +553,11 @@ def fenced(s,source_id,run_id):
 
 
 def collect(db,cfg,source_id,scheduled=False,adapter=None):
+    with post_fetch.stage(db,cfg):
+        return _collect(db,cfg,source_id,scheduled,adapter)
+
+
+def _collect(db,cfg,source_id,scheduled=False,adapter=None):
     source=source_for(cfg,source_id)
     if source.id == 'vendorpanel':
         source=replace(source,interval_seconds=max(source.interval_seconds,cfg.vendorpanel_min_interval))

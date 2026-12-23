@@ -14220,6 +14220,16 @@
               "last_error": {
                 "type": "string",
                 "nullable": true
+              },
+              "enrichment_mode": {
+                "type": "string"
+              },
+              "processing_phase": {
+                "type": "string"
+              },
+              "site_refresh": {
+                "type": "object",
+                "additionalProperties": true
               }
             }
           }

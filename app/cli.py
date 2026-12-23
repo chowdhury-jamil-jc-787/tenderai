@@ -14,7 +14,7 @@ from app.config import settings
 from app.db import Database
 from app.models import now
 from app.errors import BusyError, FetchError, safe_error
-from app.services import collector,queries,accounts,settings_service,lifecycle
+from app.services import collector,queries,accounts,settings_service,lifecycle,post_fetch
 
 log=logging.getLogger(__name__)
 
@@ -442,16 +442,19 @@ def main():
             return int(result['status']!='succeeded')
         elif args.command=='fetch-all':
             results=[]
-            for source in cfg.sources.values():
-                if source.enabled:
-                    try:
-                        result=collect_manual(db,cfg,source.id)
-                    except BusyError as exc:
-                        result={'source_id':source.id,'status':'busy','error':str(exc)}
-                    except Exception as exc:
-                        result={'source_id':source.id,'status':'failed','error':safe_error(exc)}
-                    results.append(result)
-                    print_json(result)
+            with post_fetch.stage(db,cfg):
+                for source in cfg.sources.values():
+                    if source.enabled:
+                        try:
+                            result=collect_manual(db,cfg,source.id)
+                        except BusyError as exc:
+                            result={'source_id':source.id,'status':'busy','error':str(exc)}
+                        except Exception as exc:
+                            result={'source_id':source.id,'status':'failed','error':safe_error(exc)}
+                        results.append(result)
+                        print_json(result)
+            if cfg.enrich_after_fetch:
+                print('Fetch attempts finished. The main worker processes saved open notices. Check /api/worker/status for site_refresh.',file=sys.stderr)
             return int(any(r['status']!='succeeded' for r in results))
         elif args.command=='worker':
             local = args.browser_only
@@ -495,24 +498,29 @@ def main():
                         from app.services.settings_service import cleanup_history
                         cleanup_history(db)
                         next_cleanup=time.monotonic()+3600
-                    for source_id in collector.due_sources(db,cfg):
-                        if local and source_id not in BROWSER_SOURCES:
-                            continue
-                        # Reload settings for each source before claiming a lease.
-                        cfg=settings_service.effective_config(db,base_cfg)
-                        if not cfg.sources[source_id].enabled or not scheduled_here(db, source_id, local):
-                            continue
-                        try:
-                            if not local:
-                                settings_service.heartbeat(db,'collecting',source_id)
-                            collect_due_source(db, cfg, source_id, browser=use_browser)
-                        except BusyError:
-                            log.info('Source %s already running',source_id)
-                        except Exception as exc:
-                            log.error('Source %s: %s',source_id,safe_error(exc))
-                        finally:
-                            if not local:
-                                settings_service.heartbeat(db,'idle')
+                    due=collector.due_sources(db,cfg)
+                    if due:
+                        with post_fetch.stage(db,cfg):
+                            for source_id in due:
+                                if local and source_id not in BROWSER_SOURCES:
+                                    continue
+                                # Reload settings for each source before claiming a lease.
+                                cfg=settings_service.effective_config(db,base_cfg)
+                                if not cfg.sources[source_id].enabled or not scheduled_here(db, source_id, local):
+                                    continue
+                                try:
+                                    if not local:
+                                        settings_service.heartbeat(db,'collecting',source_id)
+                                    collect_due_source(db, cfg, source_id, browser=use_browser)
+                                except BusyError:
+                                    log.info('Source %s already running',source_id)
+                                except Exception as exc:
+                                    log.error('Source %s: %s',source_id,safe_error(exc))
+                                finally:
+                                    if not local:
+                                        settings_service.heartbeat(db,'idle')
+                        # Give the saved batch priority on the next worker slice.
+                        next_sites=0
                     if not local and time.monotonic() >= next_inbox:
                         next_inbox = time.monotonic()+60
                         try:
@@ -534,6 +542,8 @@ def main():
                         report=lifecycle.daily_cleanup(db,cfg)
                         if report is not None:
                             log.info('Retention: %s',report)
+                except BusyError:
+                    log.info('Another collection batch is active. Rechecking on next poll.')
                 except Exception as exc:
                     log.error('Scheduler failed: %s',safe_error(exc))
                     if not local:

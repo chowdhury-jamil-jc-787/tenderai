@@ -6,6 +6,7 @@ Network requests run between database transactions. A DB lease coordinates worke
 """
 from collections import Counter
 from dataclasses import replace
+from datetime import timezone
 import logging
 import time
 from uuid import uuid4
@@ -14,7 +15,7 @@ from sqlalchemy import select, func
 from app.models import Tender, NTTender, SourceState, now
 from app.models_v2 import AppSetting, Opportunity
 from app.normalization import digest, iso
-from app.services import collector, geo_cache, ingest
+from app.services import collector, geo_cache, ingest, post_fetch
 from app.services.location import LocationResolver
 from app.services.gemini_location import GeminiLocationService
 from app.services.ors_routes import ORSRoutesService, stored_route
@@ -53,7 +54,7 @@ def _claim(db, cfg, refs):
             # another pass even when the daily collection gate is closed.
             runs = sorted((sid, run) for sid,run in s.execute(
                 select(SourceState.id,SourceState.last_success_run_id)))
-            version = digest([runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
+            version = digest([cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
                               cfg.country,cfg.statuses,cfg.electrical_only,cfg.gemini_model,
                               cfg.gemini_location_ready,cfg.ors_ready,cfg.ors_cache_seconds,cfg.base_latitude,cfg.base_longitude])
             if state.get('version') == version and state.get('next',0)>stamp:
@@ -75,9 +76,32 @@ def _finish(db, state, totals, retry):
         state.update(totals=dict(accumulated),token=None,until=0,
                      active=state['table']<len(MODELS), retry=retry or state.get('retry',False))
         if not state['active']:
-            state.update(finished_at=iso(now()),next=int(time.time())+(3600 if state['retry'] else 86400))
+            stamp = int(time.time())
+            next_pass = stamp + (3600 if state['retry'] else 86400)
+            if state.get('next_route_check'):
+                next_pass = min(next_pass, max(stamp+60, state['next_route_check']))
+            state.update(finished_at=iso(now()), next=next_pass)
             log.info('Worksite refresh completed: %s',dict(accumulated))
         row.value=dict(state)
+
+
+def _eligible(s, row, cfg):
+    # Both NT storage copies use the same effective opportunity and deadline.
+    if row.source_id == 'manual':
+        return False
+    if (cfg.electrical_ingest and row.source_id not in ('qld_tenders','nt_tenders')
+            and not row.electrical_relevant):
+        return False
+    shared_id = row.id
+    if isinstance(row, NTTender):
+        shared_id = s.scalar(select(Tender.id).where(Tender.source_id=='nt_tenders',
+                                                     Tender.identity_key==row.identity_key))
+    op = s.get(Opportunity, shared_id) if shared_id is not None else None
+    if op and op.workflow not in ('opening','favourite'):
+        return False
+    status = ((op.overrides or {}) if op else {}).get('status',row.status)
+    deadline = (op.expiry_override if op else None) or row.expires_at or row.closing_at
+    return status == 'open' and (deadline is None or deadline > now())
 
 
 def _guard(s, row, lock=False):
@@ -170,6 +194,12 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
                     retry |= bool(routes.limited or routes.failures or routes.skipped)
             if route:
                 data.update(route)
+                if cfg.enrich_after_fetch:
+                    # A manual collection can occur between daily runs. Do not
+                    # postpone refresh until a full day after that collection.
+                    calculated = route['route_to_cbd_calculated_at' if inbound else 'route_calculated_at']
+                    due = int(calculated.replace(tzinfo=timezone.utc).timestamp()) + cfg.ors_cache_seconds + 1
+                    state['next_route_check'] = min(state.get('next_route_check', due), due)
                 totals[counted]+=1
             else:
                 data.update(dict.fromkeys(results))
@@ -182,6 +212,13 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
 
 
 def tick(db,cfg):
+    with post_fetch.stage(db,cfg,refresh=True) as acquired:
+        if acquired:
+            return _tick(db,cfg)
+    return None
+
+
+def _tick(db,cfg):
     """Process a short slice and checkpoint. Never run in a web request or init."""
     refs=collector._route_origin(db)
     state=_claim(db,cfg,refs)
@@ -207,9 +244,12 @@ def tick(db,cfg):
                         state.update(table=state['table']+1,cursor=0)
                         continue
                     protected=_guard(s,row)
+                    eligible=not cfg.enrich_after_fetch or _eligible(s,row,cfg)
                 totals['examined']+=1
                 if protected:
                     totals['protected']+=1
+                elif not eligible:
+                    totals['ineligible']+=1
                 else:
                     try:
                         row_totals = Counter()
@@ -237,7 +277,9 @@ def tick(db,cfg):
                 if (ai.calls and ai.calls>=cfg.gemini_max_calls_per_run) or (
                         routes.calls and routes.calls>=cfg.ors_max_calls_per_run):
                     break
-            totals.update(gemini_calls=ai.calls,ors_calls=routes.calls)
+            totals.update(gemini_calls=ai.calls,ors_calls=routes.calls,
+                          gemini_cache_hits=ai.cache_hits,ors_cache_hits=routes.cache_hits,
+                          gemini_failures=ai.failures,ors_failures=routes.failures)
     finally:
         _finish(db,state,totals,retry)
     return dict(totals)

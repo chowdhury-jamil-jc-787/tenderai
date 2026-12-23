@@ -512,6 +512,9 @@ class Settings:
     ors_max_calls_per_minute: int = 35
     ors_max_calls_per_day: int = 1800
     ors_cache_seconds: int = 3600
+    # Settings.load enables the worker pipeline. Explicit in-process configurations
+    # without a worker retain the synchronous API for backwards compatibility.
+    enrich_after_fetch: bool = False
 
     @property
     def gemini_location_ready(self) -> bool:
@@ -1100,7 +1103,8 @@ class Settings:
             ors_max_calls_per_run=number('ORS_MAX_CALLS_PER_RUN', 20, 0, 40),
             ors_max_calls_per_minute=number('ORS_MAX_CALLS_PER_MINUTE', 35, 0, 40),
             ors_max_calls_per_day=number('ORS_MAX_CALLS_PER_DAY', 1800, 0, 2000),
-            ors_cache_seconds=number('ORS_CACHE_SECONDS', 3600, 0, 86400),
+            enrich_after_fetch=flag('ENRICH_AFTER_FETCH', True),
+            ors_cache_seconds=number('ORS_CACHE_SECONDS', 86400 if flag('ENRICH_AFTER_FETCH', True) else 3600, 0, 86400),
         )
 
 

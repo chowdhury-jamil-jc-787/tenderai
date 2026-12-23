@@ -257,6 +257,22 @@ change them under `/api/opportunities/settings`. A verified locality may use
 a representative point. Check `location_precision` before relying on a distance
 for estimating. For a custom CBD, supply its name and coordinates together.
 
+### Fetch first, then process saved tenders
+
+Scheduled batches, CLI fetch-all and the admin batch endpoint attempt each enabled
+source and commit its eligible tenders independently. A database lease covers the
+whole batch. When a source fails or is waiting to retry, other sources can still
+finish. The main worker resumes after the batch, including after manual fetches.
+The worker must be running. Open and favourite records can receive automatic
+updates. Expired, discarded, submitted and manually protected sites are skipped.
+The worker checks verified evidence before trying Gemini, then calculates both
+directions for a single verified site. Unchanged inputs reuse valid results.
+
+GET /api/worker/status shows enrichment_mode, processing_phase and site_refresh.
+The site_refresh totals include calls and failures from completed worker slices and
+can include NT mirrors. Source job counters show only the collection stage.
+The CLI can report a failed exit code even when other sources saved notices.
+
 ### Enable the two optional services
 
 1. Keep your private `.env` outside version control. Preserve any newer local
@@ -287,7 +303,8 @@ for estimating. For a custom CBD, supply its name and coordinates together.
 | ORS_MAX_CALLS_PER_MINUTE | 35 | Shared rolling 60-second limit |
 | ORS_MAX_CALLS_PER_DAY | 1800 | Shared rolling 24-hour limit |
 | ORS_TIMEOUT_SECONDS | 10 | Route request timeout and page time budget in seconds |
-| ORS_CACHE_SECONDS | 3600 | Reuse period for stored and in-memory results, zero disables reuse |
+| ENRICH_AFTER_FETCH | true | Save first and enrich through the main worker. False restores the older inline mode. |
+| ORS_CACHE_SECONDS | 86400 | Reuse saved routes up to this many seconds. Explicit settings take precedence. Zero disables automatic storage and reuse. |
 
 These are application limits. They cannot account for another deployment using
 the same key. Workers sharing a database reserve attempts in the settings table.
@@ -308,7 +325,11 @@ totals count available outbound and return trips respectively.
 
 The worker saves verified project sites and ORS results in the existing columns.
 Results are reused only while the origin, site, routing options and configured
-cache lifetime still match. The API can request fresh routes on demand.
+cache lifetime still match. In the default mode the API returns saved results
+and never calls the routing service for a list, filter, detail or PNG request.
+A missing verified worksite or a pending calculation produces null values.
+An expired result can temporarily disappear until the next worker slice.
+The worker checks for expiry and observes the existing provider limits.
 Setting ORS_CACHE_SECONDS to zero disables worker route storage and reuse.
 Manual site and distance overrides are protected. Counts-only requests do not
 perform routing. The credentials and the configured call caps remain in force.

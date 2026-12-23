@@ -251,7 +251,7 @@ def _output(row, op, canonical_id, last_success, starred, team, personal, cfg, c
 def _route_page(candidates, limit, cfg, config):
     """Keep deferred journeys reachable via the existing GET or POST cursor."""
     page = candidates[:limit]
-    if not cfg.ors_ready or 2 * len(page) <= cfg.ors_max_calls_per_run:
+    if cfg.enrich_after_fetch or not cfg.ors_ready or 2 * len(page) <= cfg.ors_max_calls_per_run:
         return page
 
     # route_key is local. Only distinct eligible journeys use the call budget.

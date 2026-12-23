@@ -258,7 +258,7 @@ def _set_route(item, route):
 
 def add_driving_routes(items, cfg, config, *, db, deadline=None):
     """Enrich only a selected page of effective records, after closing its SQL session."""
-    if not items or not cfg.ors_ready:
+    if cfg.enrich_after_fetch or not items or not cfg.ors_ready:
         return items
     if deadline is None:
         deadline = monotonic() + max(2, cfg.ors_timeout_seconds)
@@ -275,6 +275,14 @@ def add_driving_routes(items, cfg, config, *, db, deadline=None):
 def _distance_page(db, candidates, cfg, config, limit, maximum, include_unknown):
     """Stop at a full page. Resume before any route deferred by the call budget."""
     results = []
+    if cfg.enrich_after_fetch:
+        for index,(item,_,_) in enumerate(candidates):
+            distance=item.get('distance_from_cbd_km')
+            if (include_unknown if distance is None else distance <= maximum):
+                results.append(item)
+                if len(results) == limit:
+                    return results,index+1
+        return results,len(candidates)
     deadline = monotonic() + max(2, cfg.ors_timeout_seconds)
     seen = {}
     with ORSRoutesService(cfg, cbd_refs=config['cbd'], db=db) as routes:

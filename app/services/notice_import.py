@@ -141,12 +141,14 @@ def import_file(db, cfg, path):
     from app.services import collector
     groups = parse_export(cfg, path)
     jobs = []
-    for sid, rows in groups.items():
-        local = replace(cfg, sources={**cfg.sources, sid:_source(cfg, sid)})
-        job = collector.collect(db, local, sid, adapter=_Export(rows))
-        jobs.append(job)
-        if job['status'] != 'succeeded':
-            raise FetchError(f'Import failed for {sid}. See job history. Safe to re-import stable IDs.')
+    from app.services import post_fetch
+    with post_fetch.stage(db,cfg):
+        for sid, rows in groups.items():
+            local = replace(cfg, sources={**cfg.sources, sid:_source(cfg, sid)})
+            job = collector.collect(db, local, sid, adapter=_Export(rows))
+            jobs.append(job)
+            if job['status'] != 'succeeded':
+                raise FetchError(f'Import failed for {sid}. See job history. Safe to re-import stable IDs.')
     return jobs
 
 

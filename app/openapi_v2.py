@@ -88,7 +88,9 @@ def extend_spec(spec):
         'CollectionSettingsResponse':envelope(result=obj({'poll_seconds':integer(),'sources':array(ref('Source')),
             'vendorpanel_min_interval_seconds':integer(),'geo_checks_per_run':integer()})),
         'WorkerResponse':envelope(result=obj({'state':string(),'healthy':boolean(),'heartbeat_at':timestamp(),
-            'age_seconds':integer(),'source_id':nullable,'last_error':nullable})),
+            'age_seconds':integer(),'source_id':nullable,'last_error':nullable,
+            'enrichment_mode':string(),'processing_phase':string(),
+            'site_refresh':{'type':'object','additionalProperties':True}})),
         'RefreshTenderResponse':envelope(result=obj({'source_id':string(),'next_fetch_at':timestamp(),'active_run_id':integer(nullable=True),'mode':string()})),
     })
     # Existing schemas describe the expanded response fields too.

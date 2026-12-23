@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from app.models import SourceState, Tender, FetchRun
 from app.errors import FetchError, BusyError, NotFound
-from app.services import collector, queries, accounts, settings_service
+from app.services import collector, queries, accounts, settings_service, post_fetch
 
 
 bp = Blueprint('api', __name__, url_prefix='/api')
@@ -243,43 +243,44 @@ def fetch_all():
 
     results = []
 
-    for spec in cfg.sources.values():
+    with post_fetch.stage(db,cfg):
+        for spec in cfg.sources.values():
 
-        if spec.enabled:
+            if spec.enabled:
 
-            try:
+                try:
 
-                results.append(
-                    collector.collect(
-                        db, cfg, spec.id
+                    results.append(
+                        collector.collect(
+                            db, cfg, spec.id
+                        )
                     )
-                )
 
-            except BusyError as exc:
+                except BusyError as exc:
 
-                results.append({
-                    'source_id': spec.id,
-                    'status': 'busy',
-                    'error': str(exc),
-                })
+                    results.append({
+                        'source_id': spec.id,
+                        'status': 'busy',
+                        'error': str(exc),
+                    })
 
-            except FetchError as exc:
+                except FetchError as exc:
 
-                results.append({
-                    'source_id': spec.id,
-                    'status': 'failed',
-                    'error': str(exc),
-                })
+                    results.append({
+                        'source_id': spec.id,
+                        'status': 'failed',
+                        'error': str(exc),
+                    })
 
-            except Exception as exc:
+                except Exception as exc:
 
-                from app.errors import safe_error
+                    from app.errors import safe_error
 
-                results.append({
-                    'source_id': spec.id,
-                    'status': 'failed',
-                    'error': safe_error(exc),
-                })
+                    results.append({
+                        'source_id': spec.id,
+                        'status': 'failed',
+                        'error': safe_error(exc),
+                    })
 
     return response(
         'Collection batch finished; inspect individual results',

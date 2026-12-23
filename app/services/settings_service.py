@@ -141,6 +141,7 @@ def worker_status(db, cfg):
         if row is None or row.state == 'not_started':
             return {'state': 'not_started', 'healthy': False, 'heartbeat_at': None}
         from app.services.route_worker import KEY
+        from app.services import post_fetch
         state = s.get(AppSetting, KEY)
         progress = {k:v for k,v in (state.value if state else {}).items()
                     if k in ('active','started_at','finished_at','totals')}
@@ -148,7 +149,9 @@ def worker_status(db, cfg):
         threshold = cfg.lease_seconds if row.state == 'collecting' else max(60, cfg.poll_seconds * 3)
         return {'state': row.state, 'healthy': row.state in ('idle', 'collecting') and age < threshold,
                 'heartbeat_at': iso(row.heartbeat_at), 'age_seconds': int(age),
-                'source_id': row.source_id, 'last_error': row.error, 'site_refresh': progress}
+                'source_id': row.source_id, 'last_error': row.error, 'site_refresh': progress,
+                'enrichment_mode': 'after_fetch' if cfg.enrich_after_fetch else 'inline',
+                'processing_phase': post_fetch.current(s) if cfg.enrich_after_fetch else 'inline'}
 
 
 def cleanup_history(db):
