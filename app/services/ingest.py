@@ -100,9 +100,14 @@ def _prepare_site(data, prev, cfg, now, source_id):
     saved = _evidence(prev.location_details) if prev is not None else {}
     manual = prev is not None and (saved.get('manual') or prev.location_source == 'manual')
     incoming_manual = incoming.get('manual') or data.get('location_source') == 'manual'
-    pending = (prev is not None and prev.location_verified
-               and incoming.get('reason') == 'location_enrichment_pending'
-               and saved.get('input_key') and saved['input_key'] == incoming.get('input_key'))
+    # The worker can enrich an unchanged notice with a state or planning
+    # routes before a single worksite has been verified. Preserve that evidence
+    # while a new pass is pending. API reads still check origin, key and expiry.
+    old_input = saved.get('feed_input_key') or saved.get('input_key')
+    pending = (prev is not None and incoming.get('reason') == 'location_enrichment_pending'
+               and old_input and old_input == incoming.get('input_key')
+               and (prev.location_verified or (cfg.enrich_after_fetch and
+                    (saved.get('area_routes') or (prev.state and saved.get('state') == prev.state)))))
 
     for field in _RESPONSE_FIELDS:
         data.pop(field, None)

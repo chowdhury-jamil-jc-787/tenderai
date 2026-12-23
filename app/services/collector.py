@@ -283,7 +283,8 @@ def _saved_sites(db, cfg, source, keys):
                 manual = details.get('manual') or row.location_source == 'manual'
                 if manual:
                     protected.add(key)
-                if manual or (row.location_verified and details.get('input_key') == keys[key]):
+                original_key = details.get('feed_input_key') or details.get('input_key')
+                if manual or (row.location_verified and original_key == keys[key]):
                     saved[key] = dict(details, suburb=row.suburb, postcode=row.postcode,
                                       location_source='manual' if manual else row.location_source,
                                       location_input_hash=row.location_input_hash)

@@ -71,12 +71,13 @@ def reviewed_site(resolver, record):
     scope = ' '.join([title]+lines)
     if _OTHER.search(location) or NON_SITE.search(location):
         return None
-    # Never supersede an explicit project address or a structured site.
-    if location and state_code(location) not in ('ACT','NSW','NT','QLD','SA','TAS','VIC','WA'):
-        return None
+    # A refresh may see the exact locality that an earlier review produced.
+    # Compare it only after independently matching the issuer and project title.
+    location_code = state_code(location)
+    locality = location and location_code not in ('ACT','NSW','NT','QLD','SA','TAS','VIC','WA')
     if any(SITE_LABEL.match(line) for line in lines):
         return None
-    codes = {c for c in (state,state_code(location)) if c}
+    codes = {c for c in (state, None if locality else location_code) if c}
     suffix = _TAIL.search(title)
     if suffix:
         codes.add(suffix[1].upper())
@@ -91,6 +92,12 @@ def reviewed_site(resolver, record):
         if re.search(r'\b(?:'+pattern+r')\b', signal, re.I):
             codes.add(code)
             matches.append((code,town,gid,lat,lon))
+    if locality:
+        if len(matches) != 1:
+            return None
+        expected_state, expected_town = matches[0][:2]
+        if compact(location) != compact(f'{expected_town} {expected_state}'):
+            return None
     areas = {code for buyer, pattern, code in AREAS if issuer == buyer and re.search(pattern, scope, re.I)}
     if not (matches or areas):
         return None

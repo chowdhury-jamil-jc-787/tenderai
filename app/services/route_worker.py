@@ -57,7 +57,7 @@ def _claim(db, cfg, refs):
             runs = sorted((sid, run) for sid,run in s.execute(
                 select(SourceState.id,SourceState.last_success_run_id)))
             edits = s.get(AppSetting,'confirmed_route_change')
-            version = digest(["area-estimates-v2", edits.value if edits else None, cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
+            version = digest(["area-estimates-v3-replay", edits.value if edits else None, cfg.enrich_after_fetch, runs, refs, cfg.states,cfg.radius_km,cfg.include_unknown,
                               cfg.country,cfg.statuses,cfg.electrical_only,cfg.gemini_model,
                               cfg.gemini_location_ready,cfg.ors_ready,cfg.ors_cache_seconds,cfg.base_latitude,cfg.base_longitude])
             if state.get('version') == version and state.get('next',0)>stamp:
@@ -239,6 +239,14 @@ def _process(db,cfg,row,resolver,gemini,routes,deadline,state,totals):
         if (cfg.geo_checks_per_run and cfg.enrich_after_fetch
                 and data.get('distance_from_cbd_km') is None and data.get('location_source')!='manual'):
             retry |= area_routes.calculate(data,row.location_details or {},cfg,routes,deadline,totals,state)
+    # Source comparisons use the feed as received. The geocoding lookup may
+    # use an enriched state or locality, which has a different cache key.
+    old = row.location_details or {}
+    original = old.get('feed_input_key') or old.get('input_key')
+    evidence = data.get('location_details') or {}
+    if (original and evidence and original != evidence.get('input_key')
+            and row.location_source != 'manual' and not old.get('manual')):
+        data['location_details'] = dict(evidence, feed_input_key=original)
     if not _commit(db,row,data,state):
         totals['changed_during_refresh']+=1
         retry = True
