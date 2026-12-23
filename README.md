@@ -1088,3 +1088,18 @@ approved integrations and configuration.
 TEC Opportunity Alert
 
 Ampec & Total Electrical Connection
+### VendorPanel marketplace selection
+
+The daily VPS job reads the public VendorPanel RSS feed and selects open notices
+in either **Electronic Components & Supplies** or **Engineer, Research, Tech services**.
+It matches complete category names across all organisations and regions. A notice on
+both lists counts once. Electrical and keyword preferences do not restrict this
+selection. The electrical flag still describes each notice. All other providers
+retain their own filters. The existing worker performs location and route enrichment
+after collection.
+
+Use the Opening tab with all publication dates for the full active list.
+Existing off-list rows stay in storage and saved favourites remain accessible.
+The read-only sources API shows the deployed policy and the last successful
+collection's per-list counts, exclusions and unique retained count. Per-list
+counts can overlap. The total changes when notices open or close.

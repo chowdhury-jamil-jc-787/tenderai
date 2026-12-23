@@ -703,6 +703,9 @@ def dashboard(db, cfg, args, *, at=None):
         source_status = func.coalesce(Opportunity.overrides['status'].as_string(),Tender.status)
         actual_status = case((and_(source_status.in_(['open','unknown']),expiry<=at),'closed'),else_=source_status)
         stmt = select(Tender,Opportunity,q.current_expr()).join(SourceState,SourceState.id==Tender.source_id).outerjoin(Opportunity,Opportunity.tender_id==Tender.id).options(defer(Tender.raw_payload),defer(Tender.documents))
+        from app.services import vendorpanel
+        if tab in ('opening', 'closing_soon') and vendorpanel.enabled(cfg):
+            stmt = stmt.where(vendorpanel.catalogue(s, Tender))
         if tab == 'closing_soon':
             stmt = stmt.where(workflow=='favourite' if shortlisted_only else workflow.in_(['opening','favourite']),actual_status.in_(['open','unknown']))
             boundary = at + timedelta(days=days)

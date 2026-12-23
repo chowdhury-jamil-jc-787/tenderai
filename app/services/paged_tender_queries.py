@@ -322,6 +322,7 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
     team = user_id is not None
     with db.transaction() as s:
         config = opportunities.settings(s).value
+        from app.services import vendorpanel
         for model, tag in ((NTTender, 0), (Tender, 1)):
             is_nt = tag == 0
             if source != 'all' and (source == 'nt_tenders') != is_nt and not summary:
@@ -353,6 +354,10 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
             workflow = func.coalesce(Opportunity.workflow, 'opening')
             active = workflow.in_(('opening', 'favourite'))
             opened = and_(active, effective_text('status') == 'open', or_(expiry.is_(None), expiry > at))
+            marketplace = not is_nt and vendorpanel.enabled(cfg)
+            if marketplace:
+                eligible_source = vendorpanel.catalogue(s, model)
+                opened = and_(opened, eligible_source)
             closing = and_(opened, expiry > at, expiry <= soon)
             personal = (select(Favourite.tender_id).where(
                 Favourite.tender_id == canonical, Favourite.user_id == user_id
@@ -362,11 +367,14 @@ def mobile_page(db, cfg, args, *, user_id=None, legacy=False):
             filters = [model.source_id == 'nt_tenders' if is_nt else model.source_id != 'nt_tenders']
             if not team:
                 filters.append(model.source_id != 'manual')
+            if marketplace:
+                # Existing saved favourites stay accessible on the favourite tab.
+                filters.append(or_(eligible_source, starred))
             if cfg.electrical_ingest:
                 # Do not delete older unrelated rows just to migrate the catalogue.
                 filters.append(or_(
                     model.electrical_relevant.is_(True),
-                    model.source_id.in_(['manual', 'qld_tenders']),
+                    model.source_id.in_(['manual', 'qld_tenders'] + (['vendorpanel'] if marketplace else [])),
                     starred
                 ))
             time_filter = _published_filter(model, cfg, args, at, published, config['timezone'])

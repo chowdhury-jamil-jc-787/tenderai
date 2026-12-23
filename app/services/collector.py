@@ -16,7 +16,7 @@ from app.models import (
 )
 from app.normalization import prepare, iso, digest
 from app.services.filters import business_rejection_reason, location_rejection_reason, electrical_match
-from app.services import geo_cache, lifecycle, post_fetch
+from app.services import geo_cache, lifecycle, post_fetch, vendorpanel
 from types import SimpleNamespace
 from app.services.location import LocationResolver, verified_site_fields
 from app.services.gemini_location import GeminiLocationService
@@ -358,7 +358,12 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
                     'new': 0, 'updated': 0, 'unchanged': 0}
     records, duplicates = prepare(result, source)
     unique_received = len(records)
-    if cfg.electrical_ingest and source.id not in (
+    marketplace = vendorpanel.enabled(cfg, source.id)
+    if marketplace:
+        if records and not any(r['categories'] for r in records.values()):
+            raise FetchError('VendorPanel feed missing all marketplace categories')
+        records, marketplace_stats = vendorpanel.select_open(records, now())
+    elif cfg.electrical_ingest and source.id not in (
         'nt_tenders',
         'qld_tenders'
     ):
@@ -390,7 +395,7 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
     # Use the same eligibility test for storage and mobile visibility in trade-only mode.
     for key, row in records.items():
         row['electrical_relevant'] = electrical_match(row, cfg if cfg.electrical_ingest else SimpleNamespace(categories=()))
-        if business_rejection_reason(row, cfg, at) is None:
+        if business_rejection_reason(row, cfg, at, source_id=source.id) is None:
             candidates[key] = row
     # Prioritize candidates when the lookup budget is limited.
     ordered = sorted(records, key=lambda key: (not records[key]['electrical_relevant'], key not in candidates))
@@ -426,7 +431,7 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
 
         for key in ordered:
             record = records[key]
-            business_reason = business_rejection_reason(record, cfg, now())
+            business_reason = business_rejection_reason(record, cfg, now(), source_id=source.id)
             input_key = keys.get(key)
             previous = saved.get(key)
             match = cached.get(input_key)
@@ -523,7 +528,12 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
         radius_km=radius or None, retained_candidates=len(retained), discarded=0,
         classification_counts={key: counts[key] for key in (MATCH_CONFIRMED, MATCH_NEEDS_REVIEW, MATCH_REJECTED, MATCH_UNCLASSIFIED)},
         not_modified=False, _validators={'url': result.validator_url, 'etag': result.etag, 'last_modified': result.last_modified})
-    if cfg.electrical_ingest:
+    if marketplace:
+        rejected = unique_received - len(records)
+        summary.update(marketplace_stats, unique=unique_received, discarded=rejected,
+                       skipped_non_electrical=0, selected=len(retained), filtered_out=rejected,
+                       storage_table=Tender.__tablename__)
+    elif cfg.electrical_ingest:
         rejected = unique_received - len(records)
         summary.update(unique=unique_received, discarded=rejected, skipped_non_electrical=rejected,
                        selected=len(retained), filtered_out=rejected,
@@ -585,7 +595,8 @@ def _collect(db,cfg,source_id,scheduled=False,adapter=None):
     log.info('Run %d source=%s fetching',run_id,source_id)
     try:
         validators = None
-        if adapter is None:
+        # Always read the complete public marketplace feed on eligible runs.
+        if adapter is None and not vendorpanel.enabled(cfg, source_id):
             with db.transaction() as s:
                 state = s.get(SourceState, source_id)
                 # Periodically force a full feed to enrich pending sites and

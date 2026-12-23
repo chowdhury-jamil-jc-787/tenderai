@@ -93,7 +93,11 @@ def _eligible(s, row, cfg):
     # Both NT storage copies use the same effective opportunity and deadline.
     if row.source_id == 'manual':
         return False
-    if (cfg.electrical_ingest and row.source_id not in ('qld_tenders','nt_tenders')
+    from app.services import vendorpanel
+    if vendorpanel.enabled(cfg, row.source_id):
+        if not vendorpanel.matches(row.categories):
+            return False
+    elif (cfg.electrical_ingest and row.source_id not in ('qld_tenders','nt_tenders')
             and not row.electrical_relevant):
         return False
     shared_id = row.id

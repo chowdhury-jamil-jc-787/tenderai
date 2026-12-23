@@ -120,6 +120,7 @@ def source_dict(source, row, cfg=None, last_result=None):
         if session:
             last_result = session.scalar(select(FetchRun.result).where(FetchRun.id == row.last_success_run_id))
     from app.adapters.web_portals import reader
+    from app.services import vendorpanel
     last = last_result or {}
     return {'id': source.id, 'name': source.name, 'format': source.format,
             'enabled': source.enabled, 'website': source.website,
@@ -127,6 +128,13 @@ def source_dict(source, row, cfg=None, last_result=None):
             'scheduled_reader': reader(source.id) if mode=='scheduled' else None,
             'canonical_source_id': 'sl360' if mode == 'alias' else source.id,
             'last_received': last.get('received'),
+            **({'vendorpanel_policy': vendorpanel.POLICY,
+                'marketplace_lists': list(vendorpanel.LISTS),
+                'last_vendorpanel_policy': last.get('vendorpanel_policy'),
+                'last_marketplace_counts': last.get('marketplace_counts'),
+                'last_outside_marketplace': last.get('outside_marketplace'),
+                'last_marketplace_not_open': last.get('marketplace_not_open')}
+               if vendorpanel.enabled(cfg, source.id) else {}),
             'last_collection_method': last.get('collection_method'),
             **({'portal_revision': 'vps_daily_1',
                 'last_portal_revision': last.get('portal_revision'),
@@ -258,6 +266,8 @@ def tender_query(s, args, cfg=None, *, at=None, match_status=None):
     if scope not in ('default', 'all'):
         raise ValueError('scope must be default or all')
     defaults = scope == 'default' and match_status is None and cfg is not None
+    from app.services import vendorpanel
+    marketplace = defaults and vendorpanel.enabled(cfg)
     current = boolean(args.get('current_only', 'true'), 'current_only')
     if current:
         q = _current_scope(q, cfg, match_status=MATCH_NEEDS_REVIEW)  # membership only
@@ -271,6 +281,9 @@ def tender_query(s, args, cfg=None, *, at=None, match_status=None):
         raise ValueError('Invalid state code')
     if states:
         cond = Tender.state.in_(states)
+        # The nationwide marketplace feed has no state field until enrichment.
+        if marketplace and not state and set(states) == STATES and 'include_unknown_location' not in args:
+            cond = or_(cond, and_(Tender.source_id == 'vendorpanel', Tender.state.is_(None)))
         q = q.where(or_(cond, Tender.state.is_(None)) if include_unknown else cond)
     country = args.get('country')
     if country is None and defaults:
@@ -280,8 +293,13 @@ def tender_query(s, args, cfg=None, *, at=None, match_status=None):
         aliases = ['australia','au','aus'] if country in {'australia','au','aus'} else [country]
         q = q.where(func.lower(Tender.country).in_(aliases))
     electrical = boolean(args.get('electrical_only', str(cfg.electrical_only if defaults else False)), 'electrical_only')
+    if marketplace:
+        q = q.where(vendorpanel.catalogue(s, Tender))
     if electrical:
-        q = q.where(Tender.electrical_relevant.is_(True))
+        eligible = Tender.electrical_relevant.is_(True)
+        if marketplace and 'electrical_only' not in args:
+            eligible = or_(eligible, Tender.source_id == 'vendorpanel')
+        q = q.where(eligible)
     status = args.get('status')
     if status and status != 'all':
         q = _status_filter(q, status, at)

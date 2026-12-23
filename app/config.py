@@ -515,6 +515,7 @@ class Settings:
     # Settings.load enables the worker pipeline. Explicit in-process configurations
     # without a worker retain the synchronous API for backwards compatibility.
     enrich_after_fetch: bool = False
+    vendorpanel_marketplace: bool = False
 
     @property
     def gemini_location_ready(self) -> bool:
@@ -1086,6 +1087,7 @@ class Settings:
             vendorpanel_min_interval=number('VENDORPANEL_MIN_INTERVAL_SECONDS', 3600, 60, 86400),
             legacy_keys_enabled=flag('LEGACY_API_KEYS_ENABLED', True),
             electrical_ingest=flag('ELECTRICAL_INGEST_ONLY', True),
+            vendorpanel_marketplace=True,
             daily_collection=flag('DAILY_COLLECTION', True),
             retention_days=number('TENDER_RETENTION_DAYS', 0, 0, 3650),
             nt_workflow=flag('NT_SHARED_WORKFLOW', True),

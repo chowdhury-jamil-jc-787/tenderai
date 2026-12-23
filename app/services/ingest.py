@@ -84,11 +84,11 @@ def _refresh_office_distance(data, evidence, cfg):
     evidence.update(bounds, base_latitude=base[0], base_longitude=base[1])
 
 
-def _reclassify(data, cfg, now):
+def _reclassify(data, cfg, now, source_id=None):
     # Local import avoids a cycle with collector.persist.
     from app.services.collector import _classification, _geographic_reason
 
-    business = business_rejection_reason(data, cfg, now)
+    business = business_rejection_reason(data, cfg, now, source_id=source_id or data.get('source_id'))
     reason = business or _geographic_reason(data, cfg, data.get('location_details') or {})
     data.update(match_reason=reason,
                 match_status=MATCH_UNCLASSIFIED if business else _classification(reason))
@@ -130,7 +130,7 @@ def _prepare_site(data, prev, cfg, now, source_id):
             if incoming_manual and same_point and route['route_input_hash']:
                 data.update(route)
         data['location_details'] = saved or None
-        _reclassify(data, cfg, now)
+        _reclassify(data, cfg, now, source_id)
     elif incoming_manual:
         # A manual edit was cleared/deleted after the collector read it. A feed
         # may not recreate that private address, even on a new NT mirror row.
@@ -138,7 +138,7 @@ def _prepare_site(data, prev, cfg, now, source_id):
         data.update(country='Australia', state='NT' if source_id == 'nt_tenders' else None,
                     location_verified=False,
                     location_details={'verified': False, 'reason': 'location_enrichment_pending'})
-        _reclassify(data, cfg, now)
+        _reclassify(data, cfg, now, source_id)
 
     details = data.get('location_details') or {}
     sites = details.get('sites')

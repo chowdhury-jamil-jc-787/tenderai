@@ -5,6 +5,7 @@ import re
 from urllib.parse import urlsplit, parse_qs
 
 from app.normalization import effective_status
+from app.services import vendorpanel
 
 
 # =========================================================
@@ -209,7 +210,7 @@ def electrical_match(record, cfg):
 # BUSINESS FILTER
 # =========================================================
 
-def business_rejection_reason(record, cfg, now):
+def business_rejection_reason(record, cfg, now, *, source_id=None):
     """
     Apply inexpensive business filters before attempting
     project-location resolution.
@@ -281,6 +282,10 @@ def business_rejection_reason(record, cfg, now):
             return 'country_unknown'
 
     # -----------------------------------------------------
+    # Membership replaces both the electrical test and optional keyword rules.
+    if vendorpanel.enabled(cfg, source_id):
+        return None if vendorpanel.matches(record.get('categories')) else 'outside_marketplace'
+
     # Electrical-only filtering
     # -----------------------------------------------------
 
