@@ -10,7 +10,10 @@ from app.adapters.qld_json import QLDJSONAdapter
 
 
 def adapter_for(source):
-    if source.format=='rss':
+    if source.format in ('sa_html','tamworth_html','sl360_public'):
+        from app.adapters.portal_notices import SouthAustralia, Tamworth, SL360
+        cls={'sa_html':SouthAustralia,'tamworth_html':Tamworth,'sl360_public':SL360}[source.format]
+    elif source.format=='rss':
         cls={'vendorpanel':VendorPanelAdapter,'austender':AusTenderAdapter}.get(source.id,RSSAdapter)
     elif source.format=='json':
         cls=JSONAdapter

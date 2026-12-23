@@ -1,5 +1,9 @@
 
 import re
+import time
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from app.http import FeedClient
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
@@ -46,6 +50,57 @@ class TASHTMLAdapter(Adapter):
 
     def start_url(self):
         return SEARCH_URL
+
+    def collect(self, cfg, client_factory=FeedClient, capture=None, validators=None):
+        from app.services.filters import electrical_match
+        end = time.monotonic()+cfg.fetch_budget
+        result = super().collect(cfg,client_factory,capture,validators)
+        if result.not_modified or not self.source.options.get('fetch_details',True):
+            return result
+        # Construction packages often describe trade scope only on the detail page.
+        # Rotate through the remaining notices without exceeding either worker budget.
+        day = datetime.now(timezone.utc).date().toordinal()
+        priority = re.compile(r'works?|construct|building|renovat|upgrade|refurb|fit.?out|maintenance|installation|plant|replac|rectification|residences',re.I)
+        pool = [r for r in result.records if not electrical_match(r,SimpleNamespace(categories=()))]
+        if not pool:
+            return result
+        start = (day*7)%len(pool)
+        pool = sorted(pool[start:]+pool[:start], key=lambda r:not priority.search(r['title']))
+        attempts = min(16,len(pool),max(0,cfg.max_pages-result.pages))
+        if attempts<len(pool):
+            result.warnings.append('TAS description checks are budgeted. All listing titles are checked.')
+        with client_factory(cfg,self.source) as client:
+            client.deadline=end
+            client.last_request=time.monotonic()
+            for row in pool[:attempts]:
+                if end-time.monotonic()<cfg.delay_ms/1000+3:
+                    result.warnings.append('TAS description checks stopped at time budget.')
+                    break
+                try:
+                    response=client.get(row['tender_url'],self.accept)
+                except FetchError as exc:
+                    if exc.retry_after or 'HTTP 429' in str(exc):
+                        raise
+                    result.warnings.append('TAS details unavailable. Using verified listing fields.')
+                    break
+                result.pages+=1
+                if detail_id(response.url)!=row['external_id']:
+                    result.warnings.append('Unexpected TAS detail redirect. Using listing fields.')
+                    break
+                doc=BeautifulSoup(response.body,'html.parser')
+                ref=doc.select_one('ul[name="UniqueId"]')
+                title=doc.select_one('ul[name="TRTitle"]')
+                if not (ref and title and row['reference_no']
+                        and ref.get_text(strip=True)==row['reference_no']
+                        and ' '.join(title.stripped_strings).casefold()==row['title'].casefold()):
+                    result.warnings.append('TAS detail identity could not be verified.')
+                    continue
+                label=doc.select_one('label[for="Description"]')
+                parent=label.find_parent(class_='itemrow') if label else None
+                desc=parent.select_one('.richTextDisplay') if parent else None
+                if desc:
+                    row['description']=' '.join(desc.stripped_strings)[:32000]
+        return result
 
     def parse(self, body, base):
 

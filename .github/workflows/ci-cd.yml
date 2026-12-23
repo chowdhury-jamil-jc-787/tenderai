@@ -227,7 +227,7 @@ jobs:
 
           items = [dict(notice(1, '2026-12-10', legacy['title']), ref=legacy['reference_no'],
                         buyer=legacy['organisation'], description='Electrical backup power supply'),
-                   notice(2, '2026-12-09', 'Electrical works outside retention'),
+                   notice(2, '2026-12-09', 'Electrical works published earlier and still open'),
                    notice(3, '2026-12-19', 'Catering'),
                    notice(4, '2026-12-20', 'Electrical switchboards'),
                    notice(5, None, 'Electrical missing release date')]
@@ -265,7 +265,7 @@ jobs:
                   old = s.scalar(select(Tender))
                   original_id, deadline = old.id, old.closing_at
               preview = live.direct_preview(cfg, aus, db=db)
-              assert seen == [0, 3] and preview['eligible'] == 2 and preview['pages'] == 2
+              assert seen == [0, 3] and preview['eligible'] == 4 and preview['pages'] == 2
               assert preview['warnings'] and preview['database_changes'] is False
               for mode in ['rate', 'changed', 'duplicate', 'stale']:
                   try:
@@ -285,11 +285,11 @@ jobs:
                   assert run['status'] == ('failed' if mode == 'rate' else 'succeeded'), run
                   with db.transaction() as s:
                       saved = list(s.scalars(select(Tender)))
-                      assert len(saved) == (1 if mode == 'rate' else 2)
+                      assert len(saved) == (1 if mode == 'rate' else 4)
                       old = s.get(Tender, original_id)
                       assert old.tender_url == legacy['tender_url'] and old.closing_at == deadline
                       if mode == 'ok':
-                          assert {r.reference_no for r in saved} == {legacy['reference_no'], 'REF-4'}
+                          assert {r.reference_no for r in saved} == {legacy['reference_no'], 'REF-2', 'REF-4', 'REF-5'}
           db.engine.dispose()
           print('PASS: Stipple pagination, retry, age, electrical filter, RSS identity and repeat import')
           PY
@@ -982,6 +982,10 @@ jobs:
           print(f'VPS settings: daily={cfg.daily_collection}, retention_days={cfg.retention_days}, electrical_only={cfg.electrical_ingest}')
           PY
             "$stage/build-venv/bin/python" live_tenders.py --check-direct
+            # Optional public SL360 browser. Missing OS support must not stop other sites.
+            if ! timeout 180 "$stage/build-venv/bin/python" -m playwright install chromium --only-shell; then
+              echo '::warning::SL360 browser installation failed. Check SL360 in /api/sources.'
+            fi
           )
 
           # =============================================

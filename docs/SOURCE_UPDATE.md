@@ -1,10 +1,25 @@
 # TenderAI source update
 
-The main worker uses the existing schedule, quotas, source leases, retention and admin overrides.
-Only old endpoint-free Queensland and Tasmania placeholders become active. A configured adapter
-with enabled=false stays disabled. The private environment and saved filters stay in place.
-WA opens the official New This Week menu before collecting listings. An access denial is recorded
-as a failed run and the normal backoff applies. The worker keeps earlier data subject to retention.
+The main worker uses the configured schedule, source leases, quotas and saved overrides.
+The supplied catalogue registers 11 labels for 10 unique portals. The 360 Providers entry
+is an alias of SL360. Existing configured adapters and saved disable switches take precedence.
+Legacy endpoint-free placeholders for the recognised portals are upgraded at settings load.
+No new scheduler or database migration is required.
+
+## What changes
+
+- An open tender is kept regardless of publication age. All dates can include undated notices.
+  A selected date range continues to restrict publication dates. The existing 10-day retention
+  setting now allows at least 10 days after the deadline. Missing deadlines, favourites,
+  manual opportunities, team extensions and existing QLD exemptions are protected.
+- Next scheduled reads can restore eligible notices that are still offered by providers.
+  Missing historical revisions and notices no longer in a feed require backups.
+  WA exposes a weekly list. VIC, QLD and NT still use the configured category searches.
+- The matcher checks descriptions, categories and titles for trade terms including
+  HV/LV work, switchboards, lighting, solar, BESS, cabling, EV charging and electricity supply.
+  This is a relevance filter. It cannot determine bid suitability or read unpublished scope.
+  TAS inspects up to 16 verified descriptions within the existing worker budget.
+- No new paid service or changes to the Gemini and OpenRouteService settings are required.
 
 ## Check collection
 
@@ -18,10 +33,28 @@ Unknown worksites keep a null driving distance until a valid route is available.
 
 ## SA, SL360 and Tamworth
 
-These are import-only unless an approved feed has been separately configured.
+- SA current tenders can require a supplier account. Only if your organisation is authorised
+  to automate this account and process the notices, set SA_TENDERS_USERNAME and
+  SA_TENDERS_PASSWORD in the server's private /home/ampecportal/.tender-api.env and restart
+  tender-worker.service and tender-api.service. Do not put credentials in Git or chat.
+  The adapter uses the standard SA supplier form. SSO, MFA or a changed results page may
+  require an approved export. Authenticated pages are never saved as HTML.
+- SL360 reads the public request list in a fresh Playwright session. Deployment attempts
+  to install Chromium headless shell for the service user. The host needs supported browser
+  libraries and sandbox support. A manual installation, if necessary, uses
+  `python -m playwright install chromium --only-shell` as the worker account in the app venv.
+  Only public requests are read. No private documents or personal accounts are accessed.
+- Tamworth reads the public notice summaries and AET deadlines. Portal denials are recorded
+  as failures. A job cannot import records through an access challenge.
+- Use /api/sources and /api/jobs to check last_error, last_success_at, last_collection_method,
+  last_received, last_non_electrical, last_expired_skipped and last_retained. The daily worker
+  starts at 14:00 Dhaka when DAILY_COLLECTION=true. Respect retry delays. A scheduled reader
+  still needs a successful run and matching notices for its count to increase.
+
+## Approved export fallback
+
 Use only public notice information you have permission to import and process with the configured
 location services. Do not include restricted material, passwords, personal information or signed URLs.
-The backend never signs into those websites. It does not subscribe to alerts or read mail.
 
 Copy docs/tender_notices_template.csv outside the Git repository, fill it and save as UTF-8 CSV.
 You can combine all three portals in one file. Supply one row per notice.
@@ -51,5 +84,5 @@ complete. The worker checks every minute for one file at least 30 seconds old. N
 Processed files stay private with .done or .failed suffixes. Remove old files according to your retention
 needs. After a worker interruption check for a .processing file. Review the job history before replaying.
 All rows are validated before writing. Commits are per portal. Fix failures and replay with the same
-identifiers to update existing records. The electrical rules and release-date retention still apply.
-No manual upload marks a scheduled source as successfully fetched.
+identifiers to update existing records. The electrical rules and closing-date retention still apply.
+Imports are marked authorised_csv and can count as the latest run for the day.

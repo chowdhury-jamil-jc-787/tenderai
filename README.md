@@ -865,7 +865,7 @@ the previous office-filtered matches.
 
 ## Supported Sources
 
-The included configuration enables VendorPanel, AusTender, NT category 4, Buying for Victoria and Tenders WA. Saved source overrides take precedence. Other registered sites are deferred. See [START_HERE](docs/START_HERE.md) for filtering and collection limits.
+See [collection and access](docs/SOURCE_UPDATE.md) for all ten unique sources. Saved source overrides take precedence. See [START_HERE](docs/START_HERE.md) for filtering and collection limits.
 
 ## Testing
 

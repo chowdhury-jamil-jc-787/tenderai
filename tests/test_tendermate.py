@@ -125,8 +125,8 @@ def test_backfill_and_cursors(db, cfg, policy):
 def test_days_and_retention(db, policy):
     at=datetime(2026,12,18,8)
     collect(db,policy,[raw('recent',published_at='2026-12-08'),raw('miss'),
-                       raw('old',published_at='2026-12-07'),raw('pf',published_at='2026-12-07'),
-                       raw('tf',published_at='2026-12-07')])
+                       dict(raw('old',published_at='2026-12-07'),closing_at='2026-12-07 16:00'),dict(raw('pf',published_at='2026-12-07'),closing_at='2026-12-07 16:00'),
+                       dict(raw('tf',published_at='2026-12-07'),closing_at='2026-12-07 16:00')])
     new(db,'retention@example.com','viewer')
     with db.transaction() as s:
         ids={r.external_id:r.id for r in s.scalars(select(Tender))}
@@ -140,7 +140,7 @@ def test_days_and_retention(db, policy):
     with db.transaction() as s:
         assert set(s.scalars(select(Tender.external_id)))=={'recent','miss','pf','tf'}
         assert not s.scalar(select(TenderRevision).where(TenderRevision.tender_id==ids['old']))
-    assert collect(db,p,[raw('very-old',published_at='2001-01-01')])['expired_skipped']==1
+    assert collect(db,p,[dict(raw('very-old',published_at='2001-01-01'),closing_at='2001-02-01')])['expired_skipped']==1
 
 
 def test_scheduler(db,policy,monkeypatch):
@@ -439,6 +439,9 @@ def test_expire_nt_pair_only_once(db,policy):
     collector.collect(db,policy,'nt_tenders',adapter=FixtureAdapter(policy.sources['nt_tenders']))
     with db.transaction() as s:
         saved=s.scalar(select(Tender).order_by(Tender.id))
+        for model in (Tender, NTTender):
+            for r in s.scalars(select(model)):
+                r.expires_at = datetime(2026, 12, 1)
         s.add(Opportunity(tender_id=saved.id, workflow='favourite', overrides={},version=1))
     report=lifecycle.clean(db,replace(policy,retention_days=10),apply=True,at=datetime(2027,1,5))
     assert report['count']==6
@@ -601,7 +604,7 @@ def test_wa_release_backfill_and_mobile_dates(db, policy, monkeypatch, wa_portal
     assert not wa_portal.searches and len(wa_portal.details) == 2
     assert page(**dates)['total'] == 2
     preview = lifecycle.clean(db, cfg, at=datetime(2026, 12, 25, 8), apply=False)
-    assert preview['by_source'][source] == 1
+    assert preview['by_source'][source] == 0  # Both deadlines are still ahead.
 
 
 @pytest.mark.parametrize('case', ['wrong_day', 'wrong_id', 'wrong_ref', 'conflict', 'refusal'])

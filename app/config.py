@@ -253,12 +253,19 @@ class Source:
                 'wa_html', 'vic_html',
                 'tas_html',
                 'qld_json',
+                'sa_html', 'sl360_public', 'tamworth_html',
                 'deferred'
             }:
                 raise ValueError(
-                    'Only configured RSS/JSON, NT, VIC and WA public HTML adapters are supported'
+                    'Unknown tender adapter format'
                 )
 
+            if obj.format in ('sa_html','sl360_public','tamworth_html'):
+                from app.adapters.portal_notices import PORTALS
+                if PORTALS.get(obj.id) != (obj.format,obj.url,obj.timezone):
+                    raise ValueError('Unexpected portal endpoint, source or timezone')
+                if tuple(obj.allowed_hosts) != (https_host(obj.url),):
+                    raise ValueError('Unexpected portal allowlist')
             if obj.format == 'vic_html':
                 from app.adapters.vic_html import SEARCH_URL, HOST
                 if (obj.id != 'vic_tenders' or obj.url != SEARCH_URL
@@ -661,6 +668,15 @@ class Settings:
                     item = dict(item, timezone='Australia/Adelaide')
                 if item.get('id') == 'sl360' and item.get('website') == 'https://public.sl360.au/request/open':
                     item = dict(item, website='https://public.sl360.au/request/all')
+            if (isinstance(item,dict) and item.get('format')=='deferred' and not item.get('url')
+                    and item.get('enabled',False) is False and item.get('id') in ('sl360','sa_tenders','tenderlink_tamworth')):
+                from app.adapters.portal_notices import PORTALS
+                fmt,portal_url,zone=PORTALS[item['id']]
+                # Migrate only the known original catalogue placeholders.
+                if https_host(item['website']) in {https_host(portal_url),
+                        'www.contracts.sa.gov.au' if item['id']=='sa_tenders' else https_host(portal_url)}:
+                    item=dict(item,format=fmt,url=portal_url,timezone=zone,enabled=True,
+                              allowed_hosts=[https_host(portal_url)],default_status='open')
             spec = Source.parse(item)
 
             if spec.id in sources:

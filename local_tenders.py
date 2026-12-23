@@ -155,9 +155,9 @@ def prepare_import(cfg, batches, at):
         old = closed = 0
         for key, row in records.items():
             published = row["published_at"]
-            if not published or published > at:
+            if published and published > at:
                 raise FetchError(f"{LABEL[sid]} contains a missing or future publication date.")
-            if cutoff and published < cutoff:
+            if cutoff and row["expires_at"] and row["expires_at"] < cutoff:
                 old += 1
                 continue
             if row["status"] != "open" or (row["expires_at"] and row["expires_at"] <= at):
@@ -171,7 +171,7 @@ def prepare_import(cfg, batches, at):
         for row in accepted.values():
             end = row["closing_date"] or "not supplied"
             title = " ".join(row["title"].split())[:140]
-            print(f"  {local_day(row['published_at'], zone)} -> {end}  {title}")
+            print(f"  {local_day(row['published_at'], zone) if row['published_at'] else 'undated'} -> {end}  {title}")
             print(f"  {row['tender_url']}")
         prepared[sid] = accepted
     return prepared

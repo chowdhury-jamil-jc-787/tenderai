@@ -191,7 +191,8 @@ def persist(s, cfg, source_id, run_id, records, now, *, target=None):
             prev = existing.get(key)
             # A rolling feed must not recreate yesterday's expired rows.
             # Existing favourites and saved overrides continue receiving updates.
-            if prev is None and cutoff and data.get('published_at') and data['published_at'] < cutoff:
+            deadline = data.get('expires_at') or data.get('closing_at')
+            if prev is None and cutoff and deadline and deadline < cutoff:
                 stats['expired_skipped'] = stats.get('expired_skipped', 0) + 1
                 continue
             _prepare_site(data, prev, cfg, now, source_id)

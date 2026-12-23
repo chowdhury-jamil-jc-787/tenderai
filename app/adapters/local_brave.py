@@ -6,7 +6,7 @@ live_tenders owns platform selection, browser setup and cleanup.
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 import re
 import time
@@ -121,7 +121,7 @@ def _detail(sid, raw, body):
         return False
     # The portal explicitly labels this time as Canberra local time, including DST.
     closing = date_parts(match[1], 'Australia/Sydney')[0]
-    opened = date_parts(raw['published_at'], 'Australia/Sydney')[0]
+    opened = date_parts(raw.get('published_at'), 'Australia/Sydney')[0]
     if closing is None or (opened and closing <= opened):
         return False
     raw['reference_no'] = actual
@@ -219,8 +219,6 @@ class BrowserSource:
             normalized = normalize(raw, source)
             if cfg.electrical_ingest and not electrical_match(normalized, SimpleNamespace(categories=())):
                 continue
-            if normalized['published_at'] is None:
-                raise FetchError('Missing publication date. Previous collection retained.')
             key = normalized['identity_key']
             if key in candidates:
                 raise FetchError('Duplicate public tender identity.')
@@ -232,11 +230,11 @@ class BrowserSource:
         checked = enriched = missing = retained = unverified = 0
         # New and undated notices first. Never visit every unrelated ATM in the RSS.
         order = sorted(candidates, key=lambda k: (k in previous and previous[k].closing_date is not None,
-                                                  -candidates[k][1]['published_at'].toordinal()))
+                                                  -(candidates[k][1]['published_at'] or datetime.min).toordinal()))
         for key in order:
             raw, normalized = candidates[key]
             saved = previous.get(key)
-            if cutoff and normalized['published_at'] < cutoff and saved is None:
+            if cutoff and normalized['expires_at'] and normalized['expires_at'] < cutoff and saved is None:
                 continue
             url = raw['tender_url']
             wanted = source.id == local.VIC or ('/Atm/Show/' in url and not normalized['closing_date'])

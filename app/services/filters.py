@@ -147,6 +147,41 @@ def vic_electrical_category_match(record):
     )
 
 
+# Trade-specific Australian work packages. Avoid standalone "power", "solar",
+# "cable", "pump", general construction and civil works as acceptance signals.
+TRADE = re.compile(
+    r'\b(?:'
+    r'(?:32|39)000000 (?:electronic|electrical)|distribution switchboards?|emergency lights?|exit lights?|'
+    r'mains? switch(?:boards?|gear)|distribution boards?|meter boards?|'
+    r'sub ?mains?|bus ?bars?|mcc panels?|motor control cent(?:re|er)s?|'
+    r'power (?:points?|outlets?|cabling|circuits?|factor correction)|'
+    r'(?:hv|lv|mv|ehv) (?:works?|upgrades?|installations?|switchgear|panels?|'
+    r'distribution|networks?|feeders?|cables?|reticulation|systems?|connections?)|'
+    r'(?:11|22|33|66|132|220|275|330|500) ?kv|'
+    r'earthing|lightning protection|residual current devices?|'
+    r'(?:rcd|rcbo|gpo|msb) (?:tests?|testing|installation|replacements?|upgrades?)|'
+    r'(?:standby|backup|emergency|diesel) (?:power|generators?|gensets?)|'
+    r'generator (?:sets?|installation|maintenance|upgrade|replacement)|'
+    r'uninterrupt(?:ed|ible|able) power|ups (?:installation|maintenance|replacement)|'
+    r'evse|ev charging|electric vehicle charging|charging stations? for electric vehicles?|'
+    r'photovoltaics?|solar (?:farm|array|installation|inverter|project|generation)s?|'
+    r'pv (?:systems?|arrays?|inverters?|installations?)|bess|'
+    r'flood ?lights?|floodlighting|led (?:retrofits?|lights?|upgrades?|lanterns?)|'
+    r'light towers?|sports ?field lights?|street ?light(?:ing|s)?|'
+    r'emergency (?:and )?exit (?:lights?|signs?)|'
+    r'(?:optical fibre|fibre optic|cat ?6a?|extra low voltage|elv) (?:cables?|cabling|works?|systems?)|'
+    r'cable (?:trays?|ladders?|reticulation)|dali (?:controls?|drivers?)|'
+    r'electricity (?:retail|procurement|transmission|metering)|electrotechnology|rewir(?:e|ing)|electrification|electrics|'
+    r'(?:electrical )?test (?:and )?tag(?:ging)?'
+    r')\b', re.I)
+
+
+def trade_scope(text):
+    text = re.sub(r'[-‐‑–—/&+_]+', ' ', text)
+    text = ' '.join(text.split())
+    return bool(ELECTRICAL_SCOPE.search(text) or TRADE.search(text))
+
+
 def electrical_match(record, cfg):
     """
     Accept electrical marketplace categories OR
@@ -160,19 +195,13 @@ def electrical_match(record, cfg):
         record.get('categories')
     )
 
-    target_categories = (
-        category_set(cfg.categories)
-        or ELECTRICAL_CATEGORIES
-    )
-
+    target_categories = category_set(cfg.categories) | ELECTRICAL_CATEGORIES
     return bool(
         vic_electrical_category_match(record)
         or categories & target_categories
-        or any(ELECTRICAL_SCOPE.search(category) for category in categories)
-
-        or ELECTRICAL_SCOPE.search(
-            scope_text(record)
-        )
+        or any(trade_scope(value) for value in categories)
+        or trade_scope(str(record.get('title') or ''))
+        or trade_scope(str(record.get('description') or ''))
     )
 
 

@@ -1,4 +1,4 @@
-> **Current version** — [Start here](START_HERE.md) covers the five enabled websites, updated collection policy, mobile API and retention. It supersedes conflicting examples in this earlier reference.
+> **Current version** — [Start here](START_HERE.md) covers the website catalogue, updated collection policy, mobile API and retention. It supersedes conflicting examples in this earlier reference.
 
 # TEC Tender API V2 integration contract
 

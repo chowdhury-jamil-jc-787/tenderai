@@ -228,7 +228,7 @@ def show_direct_schedule(db, cfg):
     if not cfg.retention_days:
         print('Retention disabled (0 days).', flush=True)
     else:
-        print(f'Retention: {cfg.retention_days} days', flush=True)
+        print(f'Retention: {cfg.retention_days} days after closing', flush=True)
     for sid, entry in report['sources'].items():
         parts = [sid, entry['state']]
         if entry.get('eligible_from'):

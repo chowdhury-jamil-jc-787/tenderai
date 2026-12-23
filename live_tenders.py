@@ -489,21 +489,21 @@ def _add_details(result, client, source, cfg, db):
         if not key or key in seen:
             raise FetchError("Missing or duplicate notice identity.")
         seen.add(key)
-        if not record["published_at"] or record["published_at"] > at:
-            raise FetchError("Missing or future publication date.")
+        if record["published_at"] and record["published_at"] > at:
+            raise FetchError("Future publication date.")
         if electrical_match(record, SimpleNamespace(categories=())):
             candidates[key] = row, record
 
     previous = _existing(db, source, list(candidates), cfg.batch_size)
     order = sorted(candidates, key=lambda key: (
         key in previous and previous[key].closing_date is not None,
-        -candidates[key][1]["published_at"].toordinal()))
+        -(candidates[key][1]["published_at"] or datetime.min).toordinal()))
     details = source.options.get("fetch_details", True)
     missed = retained = undated = 0
     for key in order:
         row, record = candidates[key]
         old = previous.get(key)
-        recent = not cutoff or record["published_at"] >= cutoff
+        recent = not cutoff or not record["expires_at"] or record["expires_at"] >= cutoff
         wanted = sid == VIC or ("/Atm/Show/" in row["tender_url"] and not record["closing_date"])
         if (recent and wanted and details and result.pages < cfg.max_pages
                 and client.deadline - time.monotonic() > 3 + cfg.delay_ms / 1000):
@@ -672,7 +672,9 @@ def _stipple_existing(db, source, rows, batch_size):
         row["external_id"] = old.external_id
         if local.AUS_LINK.fullmatch(old.tender_url or ""):
             row["tender_url"] = old.tender_url
-        if old.published_at and local.local_day(old.published_at, zone) == row["published_at"]:
+        if old.published_at and not row["published_at"]:
+            row["published_at"] = iso(old.published_at)
+        elif old.published_at and local.local_day(old.published_at, zone) == row["published_at"]:
             if (old.raw_payload or {}).get("normalization", {}).get("published_precision") != "date":
                 row["published_at"] = iso(old.published_at)
         if old.closing_at and iso(old.closing_date) == row["closing_at"]:
@@ -707,16 +709,13 @@ def _stipple_collect(cfg, source, db, capture):
                 if row["external_id"] in seen:
                     raise FetchError("Repeated Stipple page or notice. No partial save.")
                 seen.add(row["external_id"])
-                if row["published_at"]:
-                    result.records.append(row)
+                result.records.append(row)
             if capture:
                 capture(result.pages, body)
             client.remaining()
-    if not result.records:
-        raise FetchError("No dated AusTender notices returned by Stipple.")
-    skipped = len(seen) - len(result.records)
-    if skipped:
-        result.warnings.append(f"Stipple skipped {skipped} notice(s) without a publication date.")
+    undated = sum(not row["published_at"] for row in result.records)
+    if undated:
+        result.warnings.append(f"Kept {undated} notice(s) without a publication date.")
     print(f"Stipple | total {len(seen)} | pages {result.pages} | refreshed {snapshot[1]}", flush=True)
     _stipple_existing(db, source, result.records, cfg.batch_size)
     return result

@@ -110,6 +110,7 @@ def run_dict(row):
 
 
 def source_dict(source, row, cfg=None, last_result=None):
+    import os
     from app.services.notice_import import PORTALS
     mode = ('alias' if source.id == 'providers360' else 'authorised_csv' if source.id in PORTALS
             else 'deferred') if source.format == 'deferred' else ('scheduled' if source.enabled else 'disabled')
@@ -124,6 +125,13 @@ def source_dict(source, row, cfg=None, last_result=None):
             'collection_mode': mode,
             'canonical_source_id': 'sl360' if mode == 'alias' else source.id,
             'last_received': last.get('received'),
+            'last_collection_method': last.get('collection_method'),
+            'supplier_access_configured': (bool(os.getenv('SA_TENDERS_USERNAME') and
+                                                os.getenv('SA_TENDERS_PASSWORD'))
+                                           if source.format=='sa_html' else None),
+            'last_expired_skipped': last.get('expired_skipped', 0) if last else None,
+            'last_retained': last.get('retained_candidates'),
+            'last_duplicate_count': last.get('duplicates_in_response'),
             'last_non_electrical': last.get('skipped_non_electrical'),
             'last_new': last.get('new'), 'last_updated': last.get('updated'),
             'last_verified_locations': last.get('location_verified'),

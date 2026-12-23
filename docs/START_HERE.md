@@ -45,7 +45,7 @@ $py = ".\.venv\Scripts\python.exe"
 & $py -m app.cli retention
 ```
 
-**Review the retention preview first.** Running the worker enables automatic deletion. A fetched tender is removed once its release date is more than ten calendar days old in its source timezone. A saved opening-date correction uses the business timezone. Any persisted personal favourite or current team favourite protects the record. Manual opportunities and records without a known release date are excluded. Other old fetched records, including discarded or submitted records without a saved star, can expire with their related history, edits and supplements. Aggregate cleanup actions are audited. Set TENDER_RETENTION_DAYS=0 to disable expiry. The optional command `python -m app.cli retention --apply` deletes eligible records immediately. No immediate cleanup command is required for normal operation.
+**Retention starts after the closing deadline.** The normal 10-day grace period uses the source's local calendar. An extended team deadline also protects the tender. Unknown deadlines stay in storage. Any persisted personal favourite or current team favourite protects the record. Manual opportunities and QLD keep their existing exemptions. Other old fetched records, including discarded or submitted records without a saved star, can expire with their related history, edits and supplements. Aggregate cleanup actions are audited. Set TENDER_RETENTION_DAYS=0 to disable expiry. The optional command `python -m app.cli retention --apply` deletes eligible records immediately. No immediate cleanup command is required for normal operation.
 
 For a self-managed Windows instance, start these processes in separate terminals after checking the configuration. Use the same database configuration in each.
 
@@ -132,12 +132,12 @@ The worker checks for the first daily run at 14:00 Asia/Dhaka. It catches up lat
 | Source | Input | Storage |
 |---|---|---|
 | VendorPanel | Public RSS | Shared tenders |
-| AusTender | Current ATM RSS | Shared tenders |
+| AusTender | Stipple public feed or configured ATM RSS | Shared tenders |
 | Tenders WA | New This Week plus public details | Shared tenders |
 | NT | Current category 4, Electrical/Mechanical | Dedicated NT plus shared workflow link |
 | Buying for Victoria | Open notices, UNSPSC families 39 and 32 | Shared tenders |
 
-Unimplemented sources remain deferred. The database's saved enabled settings take precedence over .env. Inspect them before overriding. Example commands from an activated environment follow.
+See [website collection](SOURCE_UPDATE.md) for QLD, TAS, SA, SL360 and Tamworth, including access requirements. The database's saved enabled settings take precedence over .env. Inspect them before overriding. Example commands from an activated environment follow.
 
 ```powershell
 python -m app.cli sources
@@ -168,7 +168,7 @@ The office radius remains separate. See [the API guide](API.md#combined-tender-r
 
 | File or module | Change |
 |---|---|
-| app/config.py, .env, .env.example | Five enabled collectors, national defaults, schedule and retention flags |
+| app/config.py, .env, .env.example | Source catalogue, national defaults, schedule and retention flags |
 | app/adapters/registry.py, vic_html.py, wa_html.py | Register validated HTML sources with bounded requests and safe detail links |
 | app/services/filters.py, collector.py, ingest.py | Electrical screening, deduplication, date policy and NT workflow linkage |
 | app/services/location.py, geo_cache.py | Resolve Australian locations and retain evidence |

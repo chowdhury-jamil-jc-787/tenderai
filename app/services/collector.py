@@ -359,7 +359,7 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
     ):
         # Do not geocode, cache, record sample text or write unrelated notices.
         records = {k: r for k, r in records.items()
-                   if electrical_match(r, SimpleNamespace(categories=()))}
+                   if electrical_match(r, cfg)}
     if source.id == 'nt_tenders' and any(
             r['state'] != 'NT' or r['categories'] != ['Electrical/Mechanical'] for r in records.values()):
         raise FetchError('NT record outside category 4; refusing partial save')
@@ -382,9 +382,9 @@ def pipeline(cfg, source, capture=None, adapter=None, db=None, validators=None):
     cache_updates = {}
     checks = verified = 0
     radius = cfg.radius_km
-    # Electrical relevance is independent of the office's preferred categories.
+    # Use the same eligibility test for storage and mobile visibility in trade-only mode.
     for key, row in records.items():
-        row['electrical_relevant'] = electrical_match(row, SimpleNamespace(categories=()))
+        row['electrical_relevant'] = electrical_match(row, cfg if cfg.electrical_ingest else SimpleNamespace(categories=()))
         if business_rejection_reason(row, cfg, at) is None:
             candidates[key] = row
     # Prioritize candidates when the lookup budget is limited.
@@ -579,6 +579,7 @@ def collect(db,cfg,source_id,scheduled=False,adapter=None):
             at=now()
             meta = summary.pop('_validators', {})
             if not summary.get('not_modified'):
+                summary['collection_method'] = source.format
                 summary.update(persist(s,cfg,source_id,run_id,records,at))
                 if source_id == 'nt_tenders' and cfg.nt_workflow:
                     # Same normalized identity, independent PKs. Combined reads exclude mirrors.

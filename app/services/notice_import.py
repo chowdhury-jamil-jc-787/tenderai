@@ -40,8 +40,8 @@ def _column(name):
 
 def _source(cfg, sid):
     spec = cfg.sources.get(sid)
-    if not spec or sid not in PORTALS or spec.format != 'deferred':
-        raise FetchError('Import requires an import-only catalogue entry.')
+    if not spec or sid not in PORTALS or spec.format not in ('deferred','sa_html','sl360_public','tamworth_html'):
+        raise FetchError('Import requires a supported portal catalogue entry.')
     # This transient object cannot be scheduled or passed to the network registry.
     return replace(spec, format='authorised_csv', enabled=True, timezone=PORTALS[sid][0])
 

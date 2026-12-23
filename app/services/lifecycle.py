@@ -1,4 +1,4 @@
-"""Daily scheduling, NT identity migration and release-date retention.
+"""Daily scheduling, NT identity migration and post-deadline retention.
 
 All stored timestamps are naive UTC. Day boundaries use the source's local
 calendar. A collection lock and a second due check prevent worker races.
@@ -6,7 +6,7 @@ calendar. A collection lock and a second due check prevent worker races.
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, delete, or_, and_, exists
+from sqlalchemy import func, select, delete, or_, and_, exists
 from app.models import Tender, NTTender, NTTenderRevision, now
 from app.models_v2 import (Favourite, Opportunity, TenderRevision, TenderSupplement,
                            AppSetting, AuditLog)
@@ -21,6 +21,7 @@ def daily_start(at):
 
 
 def release_cutoff(cfg, source_id, at):
+    """UTC boundary for the configured grace period AFTER the deadline."""
     if not cfg.retention_days or source_id in (
         'manual',
         'qld_tenders'
@@ -61,17 +62,14 @@ def link_nt(db, cfg):
 
 
 def clean(db, cfg, *, apply=False, at=None):
-    """Preview or expire unfavourited fetched records. Never guess release dates."""
+    """Preview or expire unfavourited fetched records. Never infer closure from a release date."""
     at = at or now()
     totals = {}
     if not cfg.retention_days:
         return dict(enabled=False, count=0, by_source={}, applied=False)
-    from app.services.opportunities import settings
-    with db.transaction() as s:
-        zone = ZoneInfo(settings(s).value['timezone'])
-    local_day = at.replace(tzinfo=timezone.utc).astimezone(zone).date()
-    override_cutoff = datetime.combine(local_day - timedelta(days=cfg.retention_days),
-                                       time.min, zone).astimezone(timezone.utc).replace(tzinfo=None)
+    # Do not delete on age alone. A missing deadline never proves closure.
+    # Require the source deadline to have passed AND honour any extension.
+    deadline = func.coalesce(Tender.expires_at, Tender.closing_at)
     for source in cfg.sources:
         cutoff = release_cutoff(cfg, source, at)
         if not cutoff or (source == 'nt_tenders' and not cfg.nt_workflow):
@@ -84,10 +82,7 @@ def clean(db, cfg, *, apply=False, at=None):
                 # protections after locking. No unbounded loads of raw payloads.
                 stmt = select(Tender.id, Tender.identity_key).where(
                     Tender.id > last, Tender.source_id == source,
-                    or_(Tender.published_at < cutoff,
-                        exists(select(Opportunity.tender_id).where(
-                            Opportunity.tender_id == Tender.id,
-                            Opportunity.opening_override < override_cutoff)))
+                    deadline < cutoff
                 ).order_by(Tender.id).limit(min(cfg.batch_size, 250))
                 rows = s.execute(stmt.with_for_update() if apply else stmt).all()
                 if not rows:
@@ -97,8 +92,8 @@ def clean(db, cfg, *, apply=False, at=None):
                 expired = select(Tender.id).outerjoin(
                     Opportunity, Opportunity.tender_id == Tender.id).where(
                     Tender.id.in_(ids),
-                    or_(Opportunity.opening_override < override_cutoff,
-                        and_(Opportunity.opening_override.is_(None), Tender.published_at < cutoff)),
+                    deadline < cutoff,
+                    or_(Opportunity.expiry_override.is_(None), Opportunity.expiry_override < cutoff),
                     or_(Opportunity.workflow.is_(None), Opportunity.workflow != 'favourite'),
                     ~exists(select(Favourite.tender_id).where(Favourite.tender_id == Tender.id)))
                 eligible = set(s.scalars(expired))
